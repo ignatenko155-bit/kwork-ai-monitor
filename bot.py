@@ -1,0 +1,196 @@
+"""Основной модуль мониторинга проектов Kwork и отправки уведомлений."""
+from __future__ import annotations
+
+import sys
+
+sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+
+import asyncio
+import logging
+from datetime import datetime, timezone
+
+import ai_client
+import config
+import handlers
+import notifier
+import parser
+import storage
+import user_settings
+from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.client.session.aiohttp import AiohttpSession
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramAPIError
+from aiogram.types import LinkPreviewOptions
+from filters import check_filters, is_priority
+
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+
+logger = logging.getLogger(__name__)
+
+async def run_monitor(bot: Bot) -> None:
+    chat_id = config.ADMIN_CHAT_ID
+    s = user_settings.get_user_settings(chat_id)
+    if not s["is_active"] or storage.is_paused():
+        return
+
+    now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    storage.set_meta("last_check_at", now_str)
+    storage.set_meta("last_status", "проверка...")
+    storage.set_meta("last_detail", "")
+
+    try:
+        res = await parser.fetch_projects(config.kwork_urls(), config.KWORK_COOKIE)
+        if res.status != "ok":
+            storage.set_meta("last_status", f"ошибка: {res.status}")
+            storage.set_meta("last_detail", str(res.detail))
+            return
+
+        projects = res.projects or []
+        storage.set_meta("last_status", "ок")
+        storage.set_meta("last_detail", f"найдено {len(projects)}")
+
+        filters_cfg = config.load_filters()
+        for p in reversed(projects):
+            if storage.is_handled(p.id):
+                continue
+
+            user_settings.increment_stat(chat_id, "checked", 1)
+
+            try:
+                ok_filter, filter_reason = check_filters(p, filters_cfg, min_budget=s["min_budget"])
+
+                if not ok_filter:
+                    storage.mark_seen(p, status="garbage", notified=1)
+                    user_settings.increment_stat(chat_id, "filtered", 1)
+                    continue
+
+                priority = is_priority(filter_reason)
+                ai_res = await ai_client.evaluate_project(
+                    title=p.title,
+                    description=p.description or "",
+                    budget=getattr(p, "budget", "") or getattr(p, "price_text", ""),
+                    project_id=str(p.id),
+                    user_stack=s["user_stack"],
+                )
+
+                if not ai_res.ok and ai_res.limit_reached:
+                    # Лимит ИИ исчерпан: проект не помечаем обработанным, вернёмся к нему после сброса лимита
+                    logger.warning("Дневной лимит ИИ исчерпан — проект %s оставлен необработанным", p.id)
+                    storage.set_meta("last_detail", f"найдено {len(projects)}, лимит ИИ исчерпан")
+                    break
+
+                storage.mark_seen(p, status="found", notified=0)
+                storage.set_ai_fields(
+                    pid=p.id,
+                    fit=ai_res.fit,
+                    reason=ai_res.reason,
+                    draft=ai_res.draft,
+                    verdict=ai_res.verdict,
+                    risk=ai_res.risk,
+                    draft_reply=ai_res.draft_reply,
+                    score=ai_res.fit_score,
+                    price=ai_res.price,
+                    term=ai_res.term
+                )
+
+                if ai_res.ok and ai_res.fit == "low" and not config.AI_NOTIFY_NO:
+                    storage.mark_seen(p, status="skipped", notified=1)
+                    continue
+
+                # Порог оценки ИИ: ниже min_ai_score карточка не отправляется
+                if ai_res.fit_score < s["min_ai_score"]:
+                    storage.mark_seen(p, status="skipped_low", notified=1)
+                    continue
+
+                user_settings.increment_stat(chat_id, "ai_passed", 1)
+
+                card_text = notifier.format_project_card(p, ai_res, priority=priority and ai_res.fit != "low")
+                reply_markup = notifier.get_card_keyboard(p.url, str(p.id), replied=False)
+
+                try:
+                    await bot.send_message(
+                        chat_id=config.ADMIN_CHAT_ID,
+                        text=card_text,
+                        reply_markup=reply_markup,
+                        link_preview_options=NO_PREVIEW
+                    )
+                    status_final = "sent" if ai_res.ok else "sent_ai_error"
+                    storage.mark_seen(p, status=status_final, notified=1)
+                    await asyncio.sleep(0.5)
+                except TelegramAPIError as te:
+                    logger.error(f"Telegram error for project {p.id}: {te}")
+            except Exception:
+                logger.exception(f"Ошибка обработки проекта {p.id}")
+                continue
+
+    except Exception as e:
+        storage.set_meta("last_status", "ошибка цикла")
+        storage.set_meta("last_detail", str(e))
+        logger.exception("Monitor loop error")
+
+async def monitor_loop(bot: Bot) -> None:
+    while True:
+        try:
+            await run_monitor(bot)
+        except Exception as e:
+            logger.exception(f"Exception in monitor_loop: {e}")
+        await asyncio.sleep(max(10, int(config.POLL_INTERVAL_SEC)))
+
+async def main() -> None:
+    log_file = config.BASE_DIR / "boot_err.txt"
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            logging.FileHandler(log_file, encoding="utf-8", mode="a"),
+        ],
+    )
+
+    storage.init_db()
+    config.load_filters()
+    user_settings.ensure_user_settings(config.ADMIN_CHAT_ID)
+
+    try:
+        config.validate()
+    except config.ConfigError as e:
+        logger.error(f"Ошибка конфигурации: {e}")
+        sys.exit(1)
+
+    session = None
+    if config.PROXY_URL:
+        try:
+            import aiohttp_socks  # noqa: F401
+        except ImportError:
+            logger.error("PROXY_URL задан, но не установлен aiohttp-socks: pip install aiohttp-socks")
+            sys.exit(1)
+        session = AiohttpSession(proxy=config.PROXY_URL)
+        logger.info(f"Telegram через прокси: {config.mask_proxy_url(config.PROXY_URL)}")
+
+    bot = Bot(token=config.BOT_TOKEN, session=session, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    dp = Dispatcher()
+    dp.include_router(handlers.router)
+
+    logger.info("Starting Kwork Monitor Bot...")
+    loop_task = asyncio.create_task(monitor_loop(bot))
+
+    try:
+        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+    finally:
+        loop_task.cancel()
+        await bot.session.close()
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        logger.info("Bot stopped by user.")
+        sys.exit(130)
+    except SystemExit as e:
+        if e.code not in (None, 0):
+            logger.error(f"Bot stopped with exit code: {e.code}")
+        else:
+            logger.info("Bot stopped.")
+        raise

@@ -1,0 +1,7 @@
+{
+  "include_keywords": ["telegram", "телеграм", "бот", "ии", "ai", "скрипт", "автоматиз", "парс", "интеграц", "api", "лендинг", "webapp"],
+  "exclude_keywords": ["фарм", "спам", "накрут", "взлом", "обход", "капч"],
+  "max_offers": 20,
+  "cheap_budget": 1500,
+  "cheap_budget_min_chars": 700
+}

@@ -1,0 +1,10 @@
+.env
+seen.db
+seen.db-*
+__pycache__/
+.venv/
+*.log
+boot_err.txt
+debug_kwork.html
+filters.json
+*.pyc
