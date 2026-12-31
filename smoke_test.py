@@ -213,6 +213,103 @@ async def test_notifier_and_error_card() -> None:
     print("test_notifier_and_error_card passed")
 
 
+async def test_backup_command_logic() -> None:
+    """Логика /backup: безопасный sqlite-снимок, отправка файлов, отказ посторонним."""
+    import sqlite3
+    from types import SimpleNamespace
+    import handlers
+
+    saved = (storage.DB_PATH, config.BASE_DIR, config.ADMIN_CHAT_ID)
+    tmp_root = Path(tempfile.mkdtemp(prefix="kwork_backup_test_"))
+    try:
+        proj = tmp_root / "proj"
+        proj.mkdir()
+        db_src = proj / "seen.db"
+        conn = sqlite3.connect(db_src)
+        conn.execute("CREATE TABLE seen (id TEXT PRIMARY KEY, title TEXT)")
+        conn.executemany("INSERT INTO seen (id, title) VALUES (?, ?)", [("b1", "one"), ("b2", "two")])
+        conn.commit()
+        conn.close()
+        conn = sqlite3.connect(db_src)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.commit()
+        conn.close()
+        (proj / "filters.json").write_text('{"include_keywords": []}', encoding="utf-8")
+
+        storage.DB_PATH = db_src
+        config.BASE_DIR = proj
+        config.ADMIN_CHAT_ID = 424242
+
+        docs: list[tuple[str, bytes | None]] = []
+        texts: list[str] = []
+
+        def make_message(user_id: int, chat_id: int):
+            msg = SimpleNamespace(
+                from_user=SimpleNamespace(id=user_id),
+                chat=SimpleNamespace(id=chat_id),
+                db_snapshot_path=None,
+            )
+
+            async def answer(text, **kwargs):
+                texts.append(text)
+
+            async def answer_document(document, **kwargs):
+                p = Path(document.path)
+                data = p.read_bytes() if p.exists() else None
+                name = getattr(document, "filename", p.name)
+                docs.append((name, data))
+                if name == "seen.db":
+                    msg.db_snapshot_path = p
+
+            msg.answer = answer
+            msg.answer_document = answer_document
+            return msg
+
+        # 1. Админ, оба файла есть: снимок БД + filters.json, без текстовых сообщений
+        msg = make_message(424242, 424242)
+        await handlers.cmd_backup(msg)
+        assert [name for name, _ in docs] == ["seen.db", "filters.json"], docs
+        assert not texts, texts
+        assert msg.db_snapshot_path is not None and msg.db_snapshot_path != db_src
+        assert not msg.db_snapshot_path.exists(), "временный снимок должен быть удалён"
+
+        snap_file = tmp_root / "snapshot_check.db"
+        snap_file.write_bytes(docs[0][1] or b"")
+        conn = sqlite3.connect(snap_file)
+        rows = conn.execute("SELECT id, title FROM seen ORDER BY id").fetchall()
+        conn.close()
+        assert rows == [("b1", "one"), ("b2", "two")], rows
+        assert json.loads((docs[1][1] or b"").decode("utf-8")) == {"include_keywords": []}
+
+        # 2. Посторонний: ничего не отправляется
+        docs.clear(); texts.clear()
+        await handlers.cmd_backup(make_message(999, 999))
+        assert not docs and not texts, (docs, texts)
+
+        # 3. from_user == админ, но chat_id чужой: тоже тишина (строгий chat_id == ADMIN_CHAT_ID)
+        await handlers.cmd_backup(make_message(424242, 777))
+        assert not docs and not texts, (docs, texts)
+
+        # 4. Файлов нет: только текстовые предупреждения, без падений
+        empty = tmp_root / "empty"
+        empty.mkdir()
+        storage.DB_PATH = empty / "seen.db"
+        config.BASE_DIR = empty
+        docs.clear(); texts.clear()
+        await handlers.cmd_backup(make_message(424242, 424242))
+        assert not docs and len(texts) == 2, (docs, texts)
+
+        # 5. Есть только filters.json: один документ + одно предупреждение
+        (empty / "filters.json").write_text("{}", encoding="utf-8")
+        docs.clear(); texts.clear()
+        await handlers.cmd_backup(make_message(424242, 424242))
+        assert [name for name, _ in docs] == ["filters.json"], docs
+        assert len(texts) == 1, texts
+        print("test_backup_command_logic passed")
+    finally:
+        storage.DB_PATH, config.BASE_DIR, config.ADMIN_CHAT_ID = saved
+
+
 async def main() -> None:
     print("Запуск smoke-тестов Kwork Monitor...")
     storage.init_db()
@@ -224,6 +321,7 @@ async def main() -> None:
     await test_storage_flow()
     test_legacy_schema_and_ai_fields()
     await test_notifier_and_error_card()
+    await test_backup_command_logic()
     print("Все smoke-тесты успешно пройдены!")
 
 

@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import html
+import sqlite3
+import tempfile
+from pathlib import Path
+
 import config
 import parser
 import storage
@@ -11,7 +15,7 @@ import keyboards
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InaccessibleMessage, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
+from aiogram.types import CallbackQuery, FSInputFile, InaccessibleMessage, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
 from filters import check_filters, is_priority
 from notifier import get_template_text, truncate_html, get_card_keyboard
 from menu_states import SettingsFSM
@@ -41,7 +45,8 @@ async def cmd_start(message: Message) -> None:
         "/status — статус мониторинга и статистика по статусам\n"
         "/last — показать 5 свежих проектов и проверку фильтров\n"
         "/pause — поставить на паузу\n"
-        "/resume — возобновить мониторинг"
+        "/resume — возобновить мониторинг\n"
+        "/backup — прислать бэкап seen.db и filters.json"
     )
     await message.answer(text)
 
@@ -139,6 +144,47 @@ async def cmd_resume(message: Message) -> None:
     storage.set_paused(False)
     user_settings.set_user_setting(message.chat.id, "is_active", 1)
     await message.answer("▶️ Мониторинг возобновлен!")
+
+
+def make_db_snapshot(src_path, dst_path) -> None:
+    """Создаёт согласованный снимок SQLite-базы через online backup API (безопасно при WAL)."""
+    src = sqlite3.connect(str(src_path))
+    try:
+        dst = sqlite3.connect(str(dst_path))
+        try:
+            src.backup(dst)
+        finally:
+            dst.close()
+    finally:
+        src.close()
+
+
+@router.message(Command("backup"))
+async def cmd_backup(message: Message) -> None:
+    """Только для ADMIN_CHAT_ID: присылает свежий снимок seen.db и файл filters.json."""
+    admin_id = config.ADMIN_CHAT_ID
+    chat_id = message.chat.id
+    if str(chat_id) != str(admin_id) or not is_admin(message.from_user.id, chat_id):
+        return
+
+    db_path = Path(storage.DB_PATH)
+    if db_path.exists():
+        try:
+            with tempfile.TemporaryDirectory(prefix="kwork_backup_") as tmp_dir:
+                snap_path = Path(tmp_dir) / "seen.db"
+                make_db_snapshot(db_path, snap_path)
+                await message.answer_document(FSInputFile(str(snap_path), filename="seen.db"))
+        except Exception as e:
+            await message.answer(f"❌ Не удалось подготовить бэкап базы: {html.escape(str(e))}")
+    else:
+        await message.answer("⚠️ Файл базы <code>seen.db</code> ещё не создан — бэкапить нечего.")
+
+    filters_path = config.BASE_DIR / "filters.json"
+    if filters_path.exists():
+        await message.answer_document(FSInputFile(str(filters_path), filename="filters.json"))
+    else:
+        await message.answer("⚠️ Файл <code>filters.json</code> ещё не создан — бэкапить нечего.")
+
 
 @router.callback_query(F.data.startswith("tpl:"))
 async def callback_template(callback: CallbackQuery) -> None:
