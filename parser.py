@@ -8,6 +8,7 @@ import logging
 import math
 import os
 import re
+import asyncio
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -412,6 +413,125 @@ async def fetch_hh_vacancies() -> FetchResult:
         return FetchResult(all_projects, "error", str(e))
 
     return FetchResult(all_projects, last_status, last_detail or f"вакансий: {len(all_projects)}")
+
+
+# =====================================================================
+# hh.ru vacancy details (полное описание через публичное API)
+# =====================================================================
+
+_HH_API_URL = "https://api.hh.ru/vacancies/{}"
+
+
+def _hh_build_structured_description(vacancy: dict) -> str:
+    """Собирает структурированное описание вакансии из JSON API hh.ru."""
+    parts: list[str] = []
+    exp = vacancy.get("experience") or {}
+    if exp.get("name"):
+        parts.append(f"Опыт работы: {exp['name']}")
+    schedule = vacancy.get("schedule") or {}
+    if schedule.get("name"):
+        parts.append(f"График: {schedule['name']}")
+    employment = vacancy.get("employment") or {}
+    if employment.get("name"):
+        parts.append(f"Занятость: {employment['name']}")
+    key_skills = vacancy.get("key_skills") or []
+    if key_skills:
+        skills = ", ".join(ks.get("name", "") for ks in key_skills if ks.get("name"))
+        if skills:
+            parts.append(f"Ключевые навыки: {skills}")
+    descr = clean_text(vacancy.get("description") or "")
+    if descr:
+        parts.append(f"Описание: {descr[:2500]}")
+    return "\n".join(parts)
+
+
+async def fetch_hh_vacancy_details(vacancy_id: str, client: httpx.AsyncClient) -> str | None:
+    """Догружает полное описание вакансии hh.ru через публичное API.
+    Возвращает структурированный текст или None при любой ошибке (fallback на RSS-описание).
+    """
+    try:
+        headers = dict(HEADERS)
+        headers.update(config.HH_RSS_HEADERS)
+        url = _HH_API_URL.format(vacancy_id)
+        resp = await client.get(url, headers=headers, timeout=10.0)
+        if resp.status_code != 200:
+            log.info("hh.ru API %s | HTTP %s | fallback на RSS", vacancy_id, resp.status_code)
+            return None
+        data = resp.json()
+        return _hh_build_structured_description(data)
+    except Exception as e:
+        log.warning("hh.ru API %s | ошибка %s | fallback на RSS", vacancy_id, e)
+        return None
+
+
+# =====================================================================
+# career.habr.com vacancy details (полное описание из HTML)
+# =====================================================================
+
+async def fetch_habr_vacancy_details(url: str, client: httpx.AsyncClient) -> str | None:
+    """Догружает полное описание вакансии Хабр Карьеры из HTML-страницы.
+    Возвращает очищенный текст или None при любой ошибке (fallback на RSS).
+    """
+    try:
+        headers = dict(HEADERS)
+        headers["Accept"] = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        resp = await client.get(url, headers=headers, timeout=10.0)
+        if resp.status_code != 200:
+            log.info("Habr HTML %s | HTTP %s | fallback на RSS", url, resp.status_code)
+            return None
+        html_text = resp.text
+        # Удаляем скрипты и стили
+        clean = re.sub(r"<script[^>]*>.*?</script>", " ", html_text, flags=re.DOTALL | re.IGNORECASE)
+        clean = re.sub(r"<style[^>]*>.*?</style>", " ", clean, flags=re.DOTALL | re.IGNORECASE)
+        # Пробуем найти основной блок описания вакансии
+        descr = ""
+        m = re.search(
+            r'<div[^>]*class="[^"]*vacancy-description[^"]*"[^>]*>(.*?)</div>',
+            clean, flags=re.DOTALL | re.IGNORECASE,
+        )
+        if m:
+            descr = clean_text(m.group(1))
+        if not descr:
+            # Fallback: убираем все теги и берём очищенный текст тела
+            clean = re.sub(r"<[^>]+>", " ", clean)
+            descr = clean_text(clean)
+        if descr:
+            return descr[:2500]
+        return None
+    except Exception as e:
+        log.warning("Habr HTML %s | ошибка %s | fallback на RSS", url, e)
+        return None
+
+
+# =====================================================================
+# Обогащение описаний вакансий habr/hh полным текстом
+# =====================================================================
+
+async def enrich_vacancies(projects: list[Project], client: httpx.AsyncClient) -> list[Project]:
+    """Догружает полное описание для вакансий habr.ru и hh.ru перед передачей в ИИ.
+    Вызывается только для новых вакансий, прошедших базовый фильтр.
+    Пауза 0.3 сек между запросами.
+    """
+    for p in projects:
+        if p.source not in ("habr", "hh"):
+            continue
+        try:
+            if p.source == "hh":
+                m = re.search(r"/vacancy/(\d+)", p.url)
+                vid = m.group(1) if m else ""
+                if vid:
+                    full = await fetch_hh_vacancy_details(vid, client)
+                    if full:
+                        p.description = full
+            elif p.source == "habr":
+                if p.url and "career.habr.com" in p.url:
+                    full = await fetch_habr_vacancy_details(p.url, client)
+                    if full:
+                        p.description = full
+        except Exception as e:
+            log.warning("Обогащение %s %s | ошибка: %s", p.source, p.id, e)
+        await asyncio.sleep(0.3)
+    return projects
 
 
 # =====================================================================

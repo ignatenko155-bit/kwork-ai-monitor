@@ -119,7 +119,7 @@ def format_project_card(p: Project, ai: AIResult, priority: bool = False) -> str
     title = f"<b><a href=\"{html.escape(p.url)}\">{title_clean}</a></b>"
     
     descr_raw = p.description or ""
-    descr = html.escape(descr_raw[:600])
+    descr = html.escape(descr_raw[:350])
     if len(descr_raw) > 600:
         descr += "..."
         

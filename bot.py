@@ -7,6 +7,7 @@ sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 import asyncio
+import httpx
 import logging
 from datetime import datetime, timezone
 
@@ -56,113 +57,119 @@ async def run_monitor(bot: Bot) -> None:
         counts = {"checked": 0, "filtered": 0, "ai_passed": 0}
         src_counts = {src: {"checked": 0, "filtered": 0, "ai_passed": 0} for src in enabled_sources}
 
-        for p in reversed(projects):
-            source = getattr(p, "source", "kwork")
-            if storage.is_handled(p.id):
-                continue
-
-            user_settings.increment_stat(chat_id, "checked", 1)
-            counts["checked"] += 1
-            src_counts.setdefault(source, {"checked": 0, "filtered": 0, "ai_passed": 0})
-            src_counts[source]["checked"] += 1
-
-            try:
-                ok_filter, filter_reason = check_filters(p, filters_cfg, min_budget=s["min_budget"])
-
-                if not ok_filter:
-                    storage.mark_seen(p, status="garbage", notified=1)
-                    user_settings.increment_stat(chat_id, "filtered", 1)
-                    counts["filtered"] += 1
-                    src_counts[source]["filtered"] += 1
-                    storage.increment_source_stat(chat_id, source, "filtered", 1)
+        async with httpx.AsyncClient(
+            timeout=25.0, follow_redirects=True, headers=parser.HEADERS, trust_env=False, verify=config.get_ssl_verify()
+        ) as enrich_client:
+            for p in reversed(projects):
+                source = getattr(p, "source", "kwork")
+                if storage.is_handled(p.id):
                     continue
 
-                priority = is_priority(filter_reason)
-                ai_res = await ai_client.evaluate_project(
-                    title=p.title,
-                    description=p.description or "",
-                    budget=getattr(p, "budget", "") or getattr(p, "price_text", ""),
-                    project_id=str(p.id),
-                    user_stack=s["user_stack"],
-                    source=getattr(p, "source", "kwork"),
-                )
-
-                if not ai_res.ok and ai_res.limit_reached:
-                    # Лимит ИИ исчерпан: проект не помечаем обработанным, вернёмся к нему после сброса лимита
-                    logger.warning("Дневной лимит ИИ исчерпан — проект %s оставлен необработанным", p.id)
-                    storage.set_meta("last_detail", f"найдено {len(projects)}, лимит ИИ исчерпан")
-                    break
-
-                # Защита от спама при 429: все ключи пула исчерпали квоту
-                if not ai_res.ok and ("все ключи пула исчерпаны" in (ai_res.error or "").lower() or "429" in (ai_res.error or "")):
-                    # Не помечаем проект как seen — перепроверим после выхода ключей из кулдауна
-                    err_lower = (ai_res.error or "").lower()
-                    if "все ключи пула исчерпаны" in err_lower:
-                        now_ts = datetime.now(timezone.utc).timestamp()
-                        last_notify = storage.get_meta("last_quota_exhausted_notify", "0")
-                        try:
-                            last_ts = float(last_notify)
-                        except ValueError:
-                            last_ts = 0.0
-                        if now_ts - last_ts >= 3600:
-                            storage.set_meta("last_quota_exhausted_notify", str(now_ts))
-                            try:
-                                await bot.send_message(
-                                    chat_id=config.ADMIN_CHAT_ID,
-                                    text="⚠️ Все API-ключи ИИ временно исчерпали квоту (429). Проверка возобновится автоматически после кулдауна или добавления нового ключа.",
-                                    link_preview_options=NO_PREVIEW,
-                                )
-                            except TelegramAPIError:
-                                pass
-                    continue
-
-                storage.mark_seen(p, status="found", notified=0)
-                storage.set_ai_fields(
-                    pid=p.id,
-                    fit=ai_res.fit,
-                    reason=ai_res.reason,
-                    draft=ai_res.draft,
-                    verdict=ai_res.verdict,
-                    risk=ai_res.risk,
-                    draft_reply=ai_res.draft_reply,
-                    score=ai_res.fit_score,
-                    price=ai_res.price,
-                    term=ai_res.term
-                )
-
-                if ai_res.ok and ai_res.fit == "low" and not config.AI_NOTIFY_NO:
-                    storage.mark_seen(p, status="skipped", notified=1)
-                    continue
-
-                # Порог оценки ИИ: ниже min_ai_score карточка не отправляется
-                if ai_res.fit_score < s["min_ai_score"]:
-                    storage.mark_seen(p, status="skipped_low", notified=1)
-                    continue
-
-                user_settings.increment_stat(chat_id, "ai_passed", 1)
-                counts["ai_passed"] += 1
-                src_counts[source]["ai_passed"] += 1
-                storage.increment_source_stat(chat_id, source, "ai_passed", 1)
-
-                card_text = notifier.format_project_card(p, ai_res, priority=priority and ai_res.fit != "low")
-                reply_markup = notifier.get_card_keyboard(p.url, str(p.id), replied=False)
+                user_settings.increment_stat(chat_id, "checked", 1)
+                counts["checked"] += 1
+                src_counts.setdefault(source, {"checked": 0, "filtered": 0, "ai_passed": 0})
+                src_counts[source]["checked"] += 1
 
                 try:
-                    await bot.send_message(
-                        chat_id=config.ADMIN_CHAT_ID,
-                        text=card_text,
-                        reply_markup=reply_markup,
-                        link_preview_options=NO_PREVIEW,
-                        disable_notification=s.get("silent_mode", False),
+                    ok_filter, filter_reason = check_filters(p, filters_cfg, min_budget=s["min_budget"])
+
+                    if not ok_filter:
+                        storage.mark_seen(p, status="garbage", notified=1)
+                        user_settings.increment_stat(chat_id, "filtered", 1)
+                        counts["filtered"] += 1
+                        src_counts[source]["filtered"] += 1
+                        storage.increment_source_stat(chat_id, source, "filtered", 1)
+                        continue
+
+                    # Обогащаем описание вакансии полным текстом перед ИИ-оценкой (только habr/hh)
+                    await parser.enrich_vacancies([p], enrich_client)
+
+                    priority = is_priority(filter_reason)
+                    ai_res = await ai_client.evaluate_project(
+                        title=p.title,
+                        description=p.description or "",
+                        budget=getattr(p, "budget", "") or getattr(p, "price_text", ""),
+                        project_id=str(p.id),
+                        user_stack=s["user_stack"],
+                        source=getattr(p, "source", "kwork"),
                     )
-                    status_final = "sent" if ai_res.ok else "sent_ai_error"
-                    storage.mark_seen(p, status=status_final, notified=1)
-                    await asyncio.sleep(0.5)
-                except TelegramAPIError as te:
-                    logger.error(f"Telegram error for project {p.id}: {te}")
-            except Exception:
-                logger.exception(f"Ошибка обработки проекта {p.id}")
-                continue
+
+                    if not ai_res.ok and ai_res.limit_reached:
+                        # Лимит ИИ исчерпан: проект не помечаем обработанным, вернёмся к нему после сброса лимита
+                        logger.warning("Дневной лимит ИИ исчерпан — проект %s оставлен необработанным", p.id)
+                        storage.set_meta("last_detail", f"найдено {len(projects)}, лимит ИИ исчерпан")
+                        break
+
+                    # Защита от спама при 429: все ключи пула исчерпали квоту
+                    if not ai_res.ok and ("все ключи пула исчерпаны" in (ai_res.error or "").lower() or "429" in (ai_res.error or "")):
+                        # Не помечаем проект как seen — перепроверим после выхода ключей из кулдауна
+                        err_lower = (ai_res.error or "").lower()
+                        if "все ключи пула исчерпаны" in err_lower:
+                            now_ts = datetime.now(timezone.utc).timestamp()
+                            last_notify = storage.get_meta("last_quota_exhausted_notify", "0")
+                            try:
+                                last_ts = float(last_notify)
+                            except ValueError:
+                                last_ts = 0.0
+                            if now_ts - last_ts >= 3600:
+                                storage.set_meta("last_quota_exhausted_notify", str(now_ts))
+                                try:
+                                    await bot.send_message(
+                                        chat_id=config.ADMIN_CHAT_ID,
+                                        text="⚠️ Все API-ключи ИИ временно исчерпали квоту (429). Проверка возобновится автоматически после кулдауна или добавления нового ключа.",
+                                        link_preview_options=NO_PREVIEW,
+                                    )
+                                except TelegramAPIError:
+                                    pass
+                        continue
+
+                    storage.mark_seen(p, status="found", notified=0)
+                    storage.set_ai_fields(
+                        pid=p.id,
+                        fit=ai_res.fit,
+                        reason=ai_res.reason,
+                        draft=ai_res.draft,
+                        verdict=ai_res.verdict,
+                        risk=ai_res.risk,
+                        draft_reply=ai_res.draft_reply,
+                        score=ai_res.fit_score,
+                        price=ai_res.price,
+                        term=ai_res.term
+                    )
+
+                    if ai_res.ok and ai_res.fit == "low" and not config.AI_NOTIFY_NO:
+                        storage.mark_seen(p, status="skipped", notified=1)
+                        continue
+
+                    # Порог оценки ИИ: ниже min_ai_score карточка не отправляется
+                    if ai_res.fit_score < s["min_ai_score"]:
+                        storage.mark_seen(p, status="skipped_low", notified=1)
+                        continue
+
+                    user_settings.increment_stat(chat_id, "ai_passed", 1)
+                    counts["ai_passed"] += 1
+                    src_counts[source]["ai_passed"] += 1
+                    storage.increment_source_stat(chat_id, source, "ai_passed", 1)
+
+                    card_text = notifier.format_project_card(p, ai_res, priority=priority and ai_res.fit != "low")
+                    reply_markup = notifier.get_card_keyboard(p.url, str(p.id), replied=False)
+
+                    try:
+                        await bot.send_message(
+                            chat_id=config.ADMIN_CHAT_ID,
+                            text=card_text,
+                            reply_markup=reply_markup,
+                            link_preview_options=NO_PREVIEW,
+                            disable_notification=s.get("silent_mode", False),
+                        )
+                        status_final = "sent" if ai_res.ok else "sent_ai_error"
+                        storage.mark_seen(p, status=status_final, notified=1)
+                        await asyncio.sleep(0.5)
+                    except TelegramAPIError as te:
+                        logger.error(f"Telegram error for project {p.id}: {te}")
+                except Exception:
+                    logger.exception(f"Ошибка обработки проекта {p.id}")
+                    continue
 
         # Сохраняем статистику по источникам за сегодня
         for src, c in src_counts.items():
@@ -198,7 +205,7 @@ async def main() -> None:
     )
 
     storage.init_db()
-    removed = storage.run_one_time_jobs_reset()
+    removed = storage.run_one_time_jobs_reset(marker_key="reset_jobs_v5")
     logger.info("One-time jobs reset: removed %d records", removed)
     config.load_filters()
     user_settings.ensure_user_settings(config.ADMIN_CHAT_ID)

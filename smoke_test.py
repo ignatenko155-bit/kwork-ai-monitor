@@ -598,6 +598,92 @@ def test_run_one_time_jobs_reset() -> None:
     print("test_run_one_time_jobs_reset passed")
 
 
+async def test_enrich_vacancies() -> None:
+    """Проверка обогащения описаний вакансий habr/hh полным текстом (на моках HTTP)."""
+    hh_project = parser.Project(
+        id="hh_123456", title="Python разработчик", description="Короткое описание из RSS",
+        price_text="150 000 ₽", price_val=150000, offers_count=0,
+        buyer_wants_count=0, buyer_hire_rate=None, buyer_name="hh.ru",
+        url="https://hh.ru/vacancy/123456", source="hh",
+    )
+    habr_project = parser.Project(
+        id="habr_789", title="Python бот", description="Короткое описание из RSS",
+        price_text="По договоренности", price_val=None, offers_count=0,
+        buyer_wants_count=0, buyer_hire_rate=None, buyer_name="Хабр Карьера",
+        url="https://career.habr.com/vacancies/789", source="habr",
+    )
+    kwork_project = parser.Project(
+        id="k1", title="Kwork заказ", description="Описание кворка",
+        price_text="5000 ₽", price_val=5000, offers_count=1,
+        buyer_wants_count=0, buyer_hire_rate=None, buyer_name="Test",
+        url="https://kwork.ru/projects/1", source="kwork",
+    )
+
+    calls: list = []
+
+    def hh_handler(request: httpx.Request, n: int) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json={
+            "experience": {"name": "От 1 года до 3 лет"},
+            "schedule": {"name": "Удалённая работа"},
+            "employment": {"name": "Полная занятость"},
+            "key_skills": [{"name": "Python"}, {"name": "aiogram 3"}, {"name": "LLM API"}],
+            "description": "<p>Полное описание вакансии из API hh.ru с деталями задачи и требованиями.</p>",
+        })
+
+    def habr_handler(request: httpx.Request, n: int) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, content="""
+        <html><body>
+        <div class="vacancy-description">
+        <p>Полное описание вакансии с Хабр Карьеры с требованиями и задачами.</p>
+        </div>
+        </body></html>
+        """.encode("utf-8"), headers={"content-type": "text/html"})
+
+    orig_async_client = httpx.AsyncClient
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            self._inner = orig_async_client(
+                transport=httpx.MockTransport(lambda req: hh_handler(req, len(calls)) if "api.hh.ru" in str(req.url) else habr_handler(req, len(calls))),
+                **kwargs,
+            )
+
+        async def __aenter__(self):
+            return self._inner
+
+        async def __aexit__(self, *args):
+            await self._inner.__aexit__(*args)
+
+        async def get(self, url, **kwargs):
+            return await self._inner.get(url, **kwargs)
+
+    parser.httpx.AsyncClient = _MockClient
+    try:
+        projects = [hh_project, habr_project, kwork_project]
+        result = await parser.enrich_vacancies(projects, _MockClient())
+        hh = [p for p in result if p.id == "hh_123456"][0]
+        habr = [p for p in result if p.id == "habr_789"][0]
+        kw = [p for p in result if p.id == "k1"][0]
+
+        assert "От 1 года до 3 лет" in hh.description, hh.description
+        assert "Удалённая работа" in hh.description, hh.description
+        assert "Python" in hh.description, hh.description
+        assert "Полное описание вакансии из API" in hh.description, hh.description
+        assert len(hh.description) <= 2500 + 200, len(hh.description)
+
+        assert "Полное описание вакансии с Хабр Карьеры" in habr.description, habr.description
+        assert len(habr.description) <= 2500 + 200, len(habr.description)
+
+        # Kwork не должен обогащаться
+        assert kw.description == "Описание кворка", kw.description
+        print("test_enrich_vacancies passed")
+    finally:
+        parser.httpx.AsyncClient = orig_async_client
+
+
 async def test_source_toggle() -> None:
     """Переключатели источников в user_settings."""
     chat_id = 555555
@@ -678,6 +764,7 @@ async def main() -> None:
     test_source_badges()
     test_migrate_reset_jobs_v2()
     test_run_one_time_jobs_reset()
+    await test_enrich_vacancies()
     print("Все smoke-тесты успешно пройдены!")
 
 
