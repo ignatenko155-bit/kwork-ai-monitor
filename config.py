@@ -101,6 +101,10 @@ if _ai_api_single and _ai_api_single not in _gemini_keys:
 GEMINI_API_KEYS: list[str] = _gemini_keys
 GEMINI_API_KEY: str = _gemini_keys[0] if _gemini_keys else ""
 
+# --- Троттлинг LLM (бесплатный тариф gemini-3.5-flash-lite: 15 RPM на ключ) ---
+AI_RPM_LIMIT: int = _int_env("AI_RPM_LIMIT", 14)          # макс запросов за минуту на ключ (оставляем 1 в запас из 15)
+AI_RPM_WINDOW_SEC: int = _int_env("AI_RPM_WINDOW_SEC", 60)  # окно расчёта RPM в секундах
+
 _ai_base = (os.getenv("AI_BASE_URL") or "").strip()
 _ai_model = (os.getenv("AI_MODEL") or "").strip()
 _ds_base = (os.getenv("DEEPSEEK_BASE_URL") or "").strip()

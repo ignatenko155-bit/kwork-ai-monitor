@@ -358,8 +358,9 @@ def _hh_price_val(salary: dict | None) -> float | None:
 
 async def fetch_hh_vacancies() -> FetchResult:
     """Парсит вакансии через https://api.hh.ru/vacancies (remote + Красноярск area=54)."""
+    # HeadHunter отклоняет стандартный User-Agent httpx — используем свой, как требует API hh.ru
     headers = dict(HEADERS)
-    headers["User-Agent"] = config.HH_USER_AGENT
+    headers["User-Agent"] = "KworkAIMonitor/1.0 (ignatenko_155@mail.ru)"
     headers["Accept"] = "application/json"
     all_projects: list[Project] = []
     seen_ids: set[str] = set()
@@ -378,10 +379,11 @@ async def fetch_hh_vacancies() -> FetchResult:
                 try:
                     resp = await c.get(config.HH_API_URL, params=params)
                     code, reason = resp.status_code, resp.reason_phrase
-                    log.info("HH.ru HTTP %s %s | url=%s | params=%s", code, reason, resp.url, params)
+                    body = resp.text[:300]
+                    log.info("HH.ru HTTP %s %s | url=%s | params=%s | body=%s", code, reason, resp.url, params, body)
                     if code != 200:
                         last_status = "http_error"
-                        last_detail = f"hh.ru ({q['label']}): HTTP {code} {reason}"
+                        last_detail = f"hh.ru ({q['label']}): HTTP {code} {reason} | {body}"
                         continue
                     data = resp.json()
                     items = data.get("items") or []

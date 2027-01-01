@@ -476,6 +476,48 @@ async def test_source_toggle() -> None:
     print("test_source_toggle passed")
 
 
+async def test_ai_rpm_throttling() -> None:
+    """Троттлинг 14 RPM: после 14 запросов по ключу переключается на следующий."""
+    config.GEMINI_API_KEYS = ["rpm-key-1", "rpm-key-2"]
+    config.AI_API_KEY = ""
+    ai_client.reset_key_pool()
+    pool = ai_client.get_key_pool()
+
+    key1 = pool._keys[0]
+    now = asyncio.get_event_loop().time()
+    key1._request_timestamps = [now - 10] * 14  # 14 запросов за последние 10 сек
+
+    usable = pool._usable_keys()
+    assert key1 not in usable, "первый ключ должен быть заблокирован по RPM"
+    assert pool._keys[1] in usable, "второй ключ должен быть доступен"
+
+    next_k = pool.next_key(wait_if_all_busy=False)
+    assert next_k is not None and next_k.key == "rpm-key-2", f"ожидался rpm-key-2, got {next_k}"
+    print("test_ai_rpm_throttling passed")
+
+
+async def test_filters_strict_senior() -> None:
+    """Жёсткий отсев senior даже с тегом Python."""
+    flt = {"include_keywords": ["python"], "exclude_keywords": []}
+    p = parser.Project(
+        id="s1", title="Senior Python разработчик", description="Нужен Senior Python для бэкенда",
+        price_text="200000 ₽", price_val=200000, offers_count=1,
+        buyer_wants_count=0, buyer_hire_rate=None, buyer_name="Test", url="https://hh.ru/vacancy/1",
+        source="hh",
+    )
+    ok, r = filters_mod.check_filters(p, flt)
+    assert not ok, f"senior должен отсеиваться безусловно: {r}"
+    assert "старшая позиция" in r, r
+    print("test_filters_strict_senior passed")
+
+
+def test_hh_user_agent() -> None:
+    """User-Agent для hh.ru не стандартный httpx."""
+    src = (_BASE / "parser.py").read_text(encoding="utf-8")
+    assert "KworkAIMonitor/1.0 (ignatenko_155@mail.ru)" in src, "User-Agent hh.ru должен быть KworkAIMonitor"
+    print("test_hh_user_agent passed")
+
+
 async def main() -> None:
     print("Запуск smoke-тестов Kwork Monitor...")
     storage.init_db()
@@ -492,6 +534,9 @@ async def main() -> None:
     await test_habr_rss_parsing()
     await test_hh_vacancies_parsing()
     await test_source_toggle()
+    await test_ai_rpm_throttling()
+    await test_filters_strict_senior()
+    test_hh_user_agent()
     print("Все smoke-тесты успешно пройдены!")
 
 

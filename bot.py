@@ -92,6 +92,29 @@ async def run_monitor(bot: Bot) -> None:
                     storage.set_meta("last_detail", f"найдено {len(projects)}, лимит ИИ исчерпан")
                     break
 
+                # Защита от спама при 429: все ключи пула исчерпали квоту
+                if not ai_res.ok and ("все ключи пула исчерпаны" in (ai_res.error or "").lower() or "429" in (ai_res.error or "")):
+                    # Не помечаем проект как seen — перепроверим после выхода ключей из кулдауна
+                    err_lower = (ai_res.error or "").lower()
+                    if "все ключи пула исчерпаны" in err_lower:
+                        now_ts = datetime.now(timezone.utc).timestamp()
+                        last_notify = storage.get_meta("last_quota_exhausted_notify", "0")
+                        try:
+                            last_ts = float(last_notify)
+                        except ValueError:
+                            last_ts = 0.0
+                        if now_ts - last_ts >= 3600:
+                            storage.set_meta("last_quota_exhausted_notify", str(now_ts))
+                            try:
+                                await bot.send_message(
+                                    chat_id=config.ADMIN_CHAT_ID,
+                                    text="⚠️ Все API-ключи ИИ временно исчерпали квоту (429). Проверка возобновится автоматически после кулдауна или добавления нового ключа.",
+                                    link_preview_options=NO_PREVIEW,
+                                )
+                            except TelegramAPIError:
+                                pass
+                    continue
+
                 storage.mark_seen(p, status="found", notified=0)
                 storage.set_ai_fields(
                     pid=p.id,

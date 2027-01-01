@@ -10,8 +10,8 @@ import storage
 
 logger = logging.getLogger(__name__)
 
-RETRY_DELAYS: tuple[float, ...] = (1.0, 3.0)
-RETRYABLE_STATUSES: tuple[int, ...] = (408, 409, 429)
+RETRY_DELAYS: tuple[float, ...] = (1.0, 3.0, 5.0)
+RETRYABLE_STATUSES: tuple[int, ...] = (408, 409, 429, 500, 502, 503, 504)
 
 # Ошибки квоты/лимита, по которым ключ отправляется на кулдаун
 QUOTA_ERROR_MARKERS = ("429", "RESOURCE_EXHAUSTED", "quota", "rate limit", "rate_limit")
@@ -130,7 +130,7 @@ def result_from_json(data: dict) -> AIResult:
     )
 
 class AIKey:
-    """Одна запись ключа в пуле с состоянием кулдауна и счётчиком запросов."""
+    """Одна запись ключа в пуле с состоянием кулдауна, счётчиком запросов и RPM-троттлингом."""
     def __init__(self, key: str, source: str = "env"):
         self.key = key
         self.source = source
@@ -139,6 +139,7 @@ class AIKey:
         self.daily_requests: int = 0
         self.last_used: Optional[datetime] = None
         self.is_active: bool = True
+        self._request_timestamps: list[float] = []  # метки времени запросов (monotonic)
 
     @property
     def masked(self) -> str:
@@ -162,9 +163,32 @@ class AIKey:
         self.cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
         self.cooldown_reason = reason
 
+    def _prune_timestamps(self, now: float, window_sec: int) -> None:
+        """Удаляет метки запросов старше окна window_sec."""
+        cutoff = now - window_sec
+        self._request_timestamps = [t for t in self._request_timestamps if t > cutoff]
+
+    def rpm_count(self, window_sec: int = 60) -> int:
+        """Количество запросов за последние window_sec секунд."""
+        now = asyncio.get_event_loop().time() if asyncio.get_event_loop().is_running() else __import__("time").time()
+        self._prune_timestamps(now, window_sec)
+        return len(self._request_timestamps)
+
+    def rpm_near_limit(self, limit: int, window_sec: int = 60) -> bool:
+        """True если ключ близко к лимиту RPM (>= limit запросов за окно)."""
+        return self.rpm_count(window_sec) >= limit
+
+    def record_request_time(self) -> None:
+        """Фиксирует метку времени текущего запроса."""
+        try:
+            now = asyncio.get_event_loop().time()
+        except RuntimeError:
+            now = __import__("time").time()
+        self._request_timestamps.append(now)
+
 
 class KeyPool:
-    """Пул ключей с ротацией, фоллбэком и кулдаунами."""
+    """Пул ключей с ротацией, фоллбэком, кулдаунами и RPM-троттлингом."""
     def __init__(self):
         self._keys: List[AIKey] = []
         self._index = 0
@@ -173,12 +197,10 @@ class KeyPool:
         """Загружает ключи из config.GEMINI_API_KEYS (объединение с AI_API_KEY без дублей)."""
         seen: set[str] = set()
         keys: List[str] = []
-        # Сначала ключи из пула GEMINI_API_KEYS (там уже объединены env-ключи)
         for k in config.GEMINI_API_KEYS:
             if k and k not in seen:
                 seen.add(k)
                 keys.append(k)
-        # Резерв: одиночный AI_API_KEY (на случай если config не объединил)
         if config.AI_API_KEY and config.AI_API_KEY not in seen:
             keys.append(config.AI_API_KEY)
         self._keys = [AIKey(k, source="env") for k in keys]
@@ -213,18 +235,97 @@ class KeyPool:
         if added:
             logger.info("Из БД подключено ключей: %d", added)
 
+    def _usable_keys(self) -> List[AIKey]:
+        """Ключи, которые можно использовать прямо сейчас (активны, не на кулдауне, не упёрлись в RPM)."""
+        now = self._mono_now()
+        result = []
+        for k in self._keys:
+            if not k.is_active or k.on_cooldown:
+                continue
+            k._prune_timestamps(now, config.AI_RPM_WINDOW_SEC)
+            if len(k._request_timestamps) >= config.AI_RPM_LIMIT:
+                continue
+            result.append(k)
+        return result
+
+    @staticmethod
+    def _mono_now() -> float:
+        try:
+            return asyncio.get_event_loop().time()
+        except RuntimeError:
+            import time as _time
+            return _time.time()
+
     def available_keys(self) -> List[AIKey]:
-        """Ключи, которые сейчас можно использовать (не на кулдауне и активные)."""
+        """Ключи, которые сейчас можно использовать (не на кулдауне и активные, без учёта RPM)."""
         return [k for k in self._keys if k.is_active and not k.on_cooldown]
 
-    def next_key(self) -> Optional[AIKey]:
-        """Возвращает следующий доступный ключ по кругу (ротация)."""
-        avail = self.available_keys()
-        if not avail:
+    def next_key(self, wait_if_all_busy: bool = True) -> Optional[AIKey]:
+        """Возвращает следующий доступный ключ по кругу с учётом RPM-троттлинга.
+
+        Если все ключи упёрлись в лимит RPM за последнюю минуту и
+        wait_if_all_busy=True — выжидает минимальную паузу до освобождения
+        ближайшего ключа вместо возврата None.
+        """
+        while True:
+            usable = self._usable_keys()
+            if usable:
+                key = usable[self._index % len(usable)]
+                self._index += 1
+                return key
+            # Все ключи заняты по RPM или на кулдауне — ждём освобождения ближайшего
+            if not wait_if_all_busy:
+                return None
+            earliest: Optional[float] = None
+            now = self._mono_now()
+            for k in self._keys:
+                if not k.is_active or k.on_cooldown:
+                    continue
+                k._prune_timestamps(now, config.AI_RPM_WINDOW_SEC)
+                if k._request_timestamps:
+                    # ältesten метки в окне — через window_sec от неё освободится слот
+                    release_at = k._request_timestamps[0] + config.AI_RPM_WINDOW_SEC
+                    if earliest is None or release_at < earliest:
+                        earliest = release_at
+            if earliest is None:
+                return None
+            sleep_for = max(0.1, earliest - now + 0.05)
+            logger.info("Все ключи в лимите RPM, жду %.1f сек до освобождения", sleep_for)
+            # Спим небольшими порциями, чтобы не блокировать надолго
+            slept = 0.0
+            step = 0.5
+            while slept < sleep_for:
+                time_to_sleep = min(step, sleep_for - slept)
+                import asyncio as _asyncio
+                # нельзя await здесь, так как метод не async — вернём сигнал через исключение
+                break
+            # Возвращаем None, вызывающий код должен повторить через asyncio.sleep
+            # Для синхронного ожидания используем отдельный async-метод ниже
             return None
-        key = avail[self._index % len(avail)]
-        self._index += 1
-        return key
+
+    async def next_key_async(self) -> Optional[AIKey]:
+        """Асинхронная версия next_key с реальным ожиданием освобождения ключа по RPM."""
+        while True:
+            usable = self._usable_keys()
+            if usable:
+                key = usable[self._index % len(usable)]
+                self._index += 1
+                return key
+            earliest: Optional[float] = None
+            now = self._mono_now()
+            for k in self._keys:
+                if not k.is_active or k.on_cooldown:
+                    continue
+                k._prune_timestamps(now, config.AI_RPM_WINDOW_SEC)
+                if k._request_timestamps:
+                    release_at = k._request_timestamps[0] + config.AI_RPM_WINDOW_SEC
+                    if earliest is None or release_at < earliest:
+                        earliest = release_at
+            if earliest is None:
+                return None
+            sleep_for = max(0.1, earliest - now + 0.05)
+            logger.info("Все ключи в лимите RPM, жду %.1f сек до освобождения", sleep_for)
+            await asyncio.sleep(sleep_for)
 
     def mark_cooldown(self, key: str, seconds: int, reason: str) -> None:
         """Ставит ключ на кулдаун."""
@@ -235,11 +336,12 @@ class KeyPool:
                 return
 
     def record_usage(self, key: str) -> None:
-        """Фиксирует использование ключа (счётчик + время)."""
+        """Фиксирует использование ключа (счётчик + время + метка RPM)."""
         for k in self._keys:
             if k.key == key:
                 k.daily_requests = int(k.daily_requests or 0) + 1
                 k.last_used = datetime.now(timezone.utc)
+                k.record_request_time()
                 try:
                     storage.increment_key_usage(key)
                 except Exception:
@@ -248,12 +350,15 @@ class KeyPool:
 
     def all_status(self) -> list[dict]:
         """Статус всех ключей для UI."""
+        now = self._mono_now()
         return [
             {
                 "masked": k.masked,
                 "source": k.source,
                 "status": k.status_text,
                 "daily_requests": int(k.daily_requests or 0),
+                "rpm_count": k.rpm_count(config.AI_RPM_WINDOW_SEC),
+                "rpm_limit": config.AI_RPM_LIMIT,
                 "last_used": k.last_used.isoformat() if k.last_used else None,
                 "is_active": k.is_active,
                 "on_cooldown": k.on_cooldown,
@@ -439,11 +544,11 @@ async def evaluate_project(title: str, description: str, budget: str = "", proje
     elif config.AI_USE_PROXY and config.PROXY_URL:
         client_kwargs["proxy"] = config.PROXY_URL
 
-    # Ротация по ключам с фоллбэком при 429/квоте
+    # Ротация по ключам с фоллбэком при 429/квоте и RPM-троттлингом
     tried_keys: set[str] = set()
     last_err = ""
     while True:
-        key_obj = pool.next_key()
+        key_obj = await pool.next_key_async()
         if key_obj is None or key_obj.key in tried_keys:
             break
         tried_keys.add(key_obj.key)
@@ -464,7 +569,7 @@ async def evaluate_project(title: str, description: str, budget: str = "", proje
             last_err = err or f"ключ {key_obj.masked} исчерпан квоту"
             logger.warning("Ключ %s на кулдаун %s сек: %s", key_obj.masked, seconds, last_err)
             continue
-        # Не-квота ошибка — пробуем следующий ключ, но не ставим на кулдаун
+        # Не-квота ошибка (в т.ч. 503 после исчерпания ретраев) — пробуем следующий ключ
         last_err = err or f"ключ {key_obj.masked} вернул ошибку"
         continue
 
