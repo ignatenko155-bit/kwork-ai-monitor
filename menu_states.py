@@ -9,3 +9,4 @@ class SettingsFSM(StatesGroup):
     waiting_exclude_keywords = State()  # пользователь присылает минус-слова
     waiting_budget = State()            # пользователь присылает минимальный бюджет (число)
     waiting_stack = State()             # пользователь присылает описание своего стека
+    waiting_ai_key = State()            # пользователь присылает новый ключ API ИИ сообщением

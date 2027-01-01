@@ -12,6 +12,7 @@ import storage
 import ai_client
 import user_settings
 import keyboards
+from keyboards import SOURCE_LABELS
 import notifier
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
@@ -331,6 +332,125 @@ async def cmd_stats(message: Message) -> None:
     await message.answer(text, reply_markup=keyboards.main_reply_keyboard(s["is_active"]))
 
 
+@router.message(F.text == "🚀 Проверить сейчас")
+async def cmd_check_now(message: Message) -> None:
+    """Запуск проверки всех включённых источников вне очереди с кратким отчётом."""
+    if not is_admin(message.from_user.id, message.chat.id):
+        return
+    chat_id = message.chat.id
+    s = user_settings.get_user_settings(chat_id)
+    if not s["is_active"] or storage.is_paused():
+        await message.answer("⚠️ Мониторинг на паузе. Включите его через «▶️ Старт».")
+        return
+    msg = await message.answer("🔄 Запускаю проверку всех включённых источников…")
+    try:
+        import bot as bot_mod
+        stats = await bot_mod.run_monitor(message.bot)
+        if stats is None:
+            await msg.edit_text("⚠️ Проверка завершилась с ошибкой. Смотрите лог бота.")
+            return
+        lines = [
+            f"🚀 <b>Проверка завершена</b>\n",
+            f"🔍 Проверено новых: {stats['checked']}",
+            f"🗑 Отсеяно до ИИ: {stats['filtered']}",
+            f"🤖 Прошло ИИ: {stats['ai_passed']}",
+            "",
+            "<b>По источникам:</b>",
+        ]
+        for src, c in stats["src_counts"].items():
+            label = {"kwork": "Kwork", "habr": "Хабр Карьера", "hh": "hh.ru"}.get(src, src)
+            lines.append(f"• {label}: проверено {c['checked']}, отсеяно {c['filtered']}, прошло ИИ {c['ai_passed']}")
+        await msg.edit_text("\n".join(lines), reply_markup=keyboards.main_reply_keyboard(s["is_active"]))
+    except Exception as e:
+        await msg.edit_text(f"❌ Ошибка при проверке: {html.escape(str(e))}")
+
+
+@router.message(F.text == "🌐 Источники")
+async def cmd_sources(message: Message) -> None:
+    if not is_admin(message.from_user.id, message.chat.id):
+        return
+    chat_id = message.chat.id
+    s = user_settings.get_user_settings(chat_id)
+    srcs = storage.get_enabled_sources(chat_id)
+    await message.answer(
+        "🌐 <b>Источники вакансий</b>\nВключите/отключите площадки одним нажатием:",
+        reply_markup=keyboards.sources_menu_keyboard(srcs),
+    )
+
+
+@router.message(F.text == "🔑 API-ключи ИИ")
+async def cmd_ai_keys(message: Message) -> None:
+    if not is_admin(message.from_user.id, message.chat.id):
+        return
+    chat_id = message.chat.id
+    pool = ai_client.get_key_pool()
+    keys = pool.all_status()
+    await message.answer(
+        "🔑 <b>Пул ключей ИИ</b>\nСтатус ключей и счётчик запросов за сутки:",
+        reply_markup=keyboards.ai_keys_menu_keyboard(keys),
+    )
+
+
+@router.message(F.text == "📋 Свежие находки")
+async def cmd_last_menu(message: Message) -> None:
+    if not is_admin(message.from_user.id, message.chat.id):
+        return
+    chat_id = message.chat.id
+    await message.answer(
+        "📋 <b>Свежие находки</b>\nВыберите источник для фильтра:",
+        reply_markup=keyboards.last_source_filter_keyboard("all"),
+    )
+
+
+@router.message(F.text == "🤫 Тихий режим")
+async def cmd_silent(message: Message) -> None:
+    if not is_admin(message.from_user.id, message.chat.id):
+        return
+    chat_id = message.chat.id
+    enabled = storage.get_silent_mode(chat_id)
+    await message.answer(
+        f"🤫 <b>Тихий режим</b>\nСейчас: {'включён (уведомления без звука)' if enabled else 'выключен (со звуком)'}",
+        reply_markup=keyboards.silent_mode_keyboard(enabled),
+    )
+
+
+@router.message(F.text == "📊 Статистика суток")
+async def cmd_stats_day(message: Message) -> None:
+    if not is_admin(message.from_user.id, message.chat.id):
+        return
+    chat_id = message.chat.id
+    s = user_settings.get_user_settings(chat_id)
+    st = user_settings.get_user_stats(chat_id)
+    src_stats = storage.get_source_stats(chat_id)
+    pool = ai_client.get_key_pool()
+    keys = pool.all_status()
+    keys_lines = []
+    for k in keys:
+        keys_lines.append(f"• {k['masked']} ({k['source']}): {k['daily_requests']} запросов, {k['status']}")
+    keys_str = "\n".join(keys_lines) if keys_lines else "• ключей нет"
+    src_lines = []
+    for src in ("kwork", "habr", "hh"):
+        label = {"kwork": "Kwork", "habr": "Хабр Карьера", "hh": "hh.ru"}[src]
+        c = src_stats.get(src, {"checked": 0, "filtered": 0, "ai_passed": 0})
+        src_lines.append(f"• {label}: проверено {c['checked']}, отсеяно {c['filtered']}, прошло ИИ {c['ai_passed']}")
+    src_str = "\n".join(src_lines) if src_lines else "• нет данных"
+    text = (
+        f"📊 <b>Расширенная статистика за сутки</b>\n\n"
+        f"🔍 Проверено всего: {st['checked']}\n"
+        f"🗑 Отфильтровано до ИИ: {st['filtered']}\n"
+        f"🤖 Прошло порог ИИ (≥{s['min_ai_score']}/10): {st['ai_passed']}\n\n"
+        f"<b>По источникам:</b>\n{src_str}\n\n"
+        f"<b>Пул ключей ИИ:</b>\n{keys_str}\n"
+        f"▶️ Мониторинг: {'включён' if s['is_active'] else 'выключен'} · тихий режим: {'вкл' if storage.get_silent_mode(chat_id) else 'выкл'}"
+    )
+    await message.answer(text, reply_markup=keyboards.main_reply_keyboard(s["is_active"]))
+
+
+@router.message(F.text == "💾 Бэкап")
+async def cmd_backup_btn(message: Message) -> None:
+    await cmd_backup(message)
+
+
 # =====================================================================
 # Инлайн-обработчики меню настроек
 # =====================================================================
@@ -532,6 +652,91 @@ async def cb_noop(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+@router.callback_query(F.data.startswith("source:toggle:"))
+async def cb_source_toggle(callback: CallbackQuery) -> None:
+    chat_id = _cb_chat_id(callback)
+    if not is_admin(callback.from_user.id, chat_id):
+        await callback.answer("Доступ запрещен", show_alert=True)
+        return
+    source = callback.data.split(":", 2)[2]
+    now_on = storage.toggle_source(chat_id, source)
+    s = user_settings.get_user_settings(chat_id)
+    srcs = storage.get_enabled_sources(chat_id)
+    await _edit_or_answer(
+        callback,
+        f"🌐 <b>Источники вакансий</b>\n{'✅ Включён' if now_on else '❌ Выключен'}: {SOURCE_LABELS.get(source, source)}",
+        keyboards.sources_menu_keyboard(srcs),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "ai:key:add")
+async def cb_ai_key_add(callback: CallbackQuery, state: FSMContext) -> None:
+    await state.set_state(SettingsFSM.waiting_ai_key)
+    await _edit_or_answer(
+        callback,
+        "🔑 Пришлите новый ключ API ИИ сообщением. Сообщение с ключом будет сразу удалено из чата для безопасности.",
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "ai:key:reset")
+async def cb_ai_key_reset(callback: CallbackQuery) -> None:
+    chat_id = _cb_chat_id(callback)
+    if not is_admin(callback.from_user.id, chat_id):
+        await callback.answer("Доступ запрещен", show_alert=True)
+        return
+    cnt = ai_client.get_key_pool().reset_cooldowns()
+    await callback.answer(f"Кулдауны сброшены для {cnt} ключей", show_alert=True)
+
+
+@router.callback_query(F.data == "ai:key:test")
+async def cb_ai_key_test(callback: CallbackQuery) -> None:
+    chat_id = _cb_chat_id(callback)
+    if not is_admin(callback.from_user.id, chat_id):
+        await callback.answer("Доступ запрещен", show_alert=True)
+        return
+    await callback.answer("Тестирую ключи…")
+    pool = ai_client.get_key_pool()
+    results = await pool.test_all_keys(user_stack="")
+    lines = ["🧪 <b>Тест ключей ИИ</b>\n"]
+    for r in results:
+        mark = "✅" if r["ok"] else "❌"
+        err = f" — {html.escape(str(r['error']))}" if not r["ok"] and r["error"] else ""
+        lines.append(f"{mark} {r['masked']} ({r['source']}){err}")
+    s = user_settings.get_user_settings(chat_id)
+    await _edit_or_answer(
+        callback,
+        "\n".join(lines),
+        keyboards.ai_keys_menu_keyboard(pool.all_status()),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("last:src:"))
+async def cb_last_src(callback: CallbackQuery) -> None:
+    chat_id = _cb_chat_id(callback)
+    source = callback.data.split(":", 2)[2]
+    await _show_last_filtered(callback, source)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "silent:toggle")
+async def cb_silent_toggle(callback: CallbackQuery) -> None:
+    chat_id = _cb_chat_id(callback)
+    if not is_admin(callback.from_user.id, chat_id):
+        await callback.answer("Доступ запрещен", show_alert=True)
+        return
+    cur = storage.get_silent_mode(chat_id)
+    storage.set_silent_mode(chat_id, not cur)
+    await _edit_or_answer(
+        callback,
+        f"🤫 <b>Тихий режим</b>\nСейчас: {'включён (без звука)' if not cur else 'выключен (со звуком)'}",
+        keyboards.silent_mode_keyboard(not cur),
+    )
+    await callback.answer()
+
+
 # =====================================================================
 # FSM: ввод значений настроек
 # =====================================================================
@@ -604,6 +809,106 @@ async def fsm_stack(message: Message, state: FSMContext) -> None:
         "✅ Стек обновлён. Он будет использоваться при оценке заказов и генерации откликов.",
         reply_markup=keyboards.main_reply_keyboard(s["is_active"]),
     )
+
+
+@router.message(SettingsFSM.waiting_ai_key)
+async def fsm_ai_key(message: Message, state: FSMContext) -> None:
+    """Ввод нового ключа API ИИ сообщением. Сообщение с ключом сразу удаляется."""
+    if not is_admin(message.from_user.id, message.chat.id):
+        return
+    chat_id = message.chat.id
+    key = (message.text or "").strip()
+    # Удаляем сообщение с ключом из чата для безопасности
+    try:
+        await message.delete()
+    except Exception:
+        pass
+    s = user_settings.get_user_settings(chat_id)
+    if not key:
+        await message.answer(
+            "❌ Ключ не может быть пустым.",
+            reply_markup=keyboards.main_reply_keyboard(s["is_active"]),
+        )
+        await state.clear()
+        return
+    added = storage.add_ai_key(key, source="user")
+    # Перезагружаем пул, чтобы новый ключ сразу стал доступен
+    try:
+        ai_client.get_key_pool().load_from_db()
+    except Exception:
+        pass
+    if added:
+        await message.answer(
+            f"✅ Ключ добавлен в пул: {config.mask_key(key)}",
+            reply_markup=keyboards.main_reply_keyboard(s["is_active"]),
+        )
+    else:
+        await message.answer(
+            f"⚠️ Такой ключ уже есть в пуле: {config.mask_key(key)}",
+            reply_markup=keyboards.main_reply_keyboard(s["is_active"]),
+        )
+    await state.clear()
+
+
+async def _show_last_filtered(target, source: str = "all") -> None:
+    """Показать последние находки по источнику с причиной прохождения/отсева."""
+    from types import SimpleNamespace
+
+    if source == "all":
+        rows = storage.get_projects_by_source("kwork", 7) + storage.get_projects_by_source("habr", 7) + storage.get_projects_by_source("hh", 7)
+        rows.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
+        rows = rows[:10]
+        title = "📋 <b>Свежие находки (все источники)</b>"
+    else:
+        rows = storage.get_projects_by_source(source, 10)
+        label = SOURCE_LABELS.get(source, source)
+        title = f"📋 <b>Свежие находки ({label})</b>"
+
+    lines = [title + "\n"]
+    if not rows:
+        lines.append("Пока нет находок в базе.")
+    else:
+        for idx, r in enumerate(rows, 1):
+            title_raw = r.get("title") or ""
+            if len(title_raw) > 90:
+                title_raw = title_raw[:87] + "…"
+            src_label = SOURCE_LABELS.get(r.get("source", "kwork"), r.get("source", "kwork"))
+            status = r.get("status") or "found"
+            verdict = r.get("ai_verdict") or ""
+            reason = r.get("ai_reason") or ""
+            if status in ("sent", "sent_ai_error"):
+                cause = f"✅ отправлено ({verdict})"
+            elif status == "garbage":
+                cause = f"❌ отсеяно: {html.escape(reason)}"
+            elif status in ("skipped", "skipped_low"):
+                cause = f"⏩ пропущено ({verdict or 'низкий балл'})"
+            else:
+                cause = f"⏳ в обработке ({verdict})"
+            lines.append(
+                f"<b>{idx}.</b> [{src_label}] {html.escape(title_raw)}\n"
+                f"🔗 <a href=\"{html.escape(r.get('url') or '')}\">ссылка</a>\n"
+                f"причина: {cause}"
+            )
+
+    text = notifier.truncate_html("\n".join(lines), 4096)
+
+    # Определяем, сообщение это или callback
+    msg = getattr(target, "message", None)
+    chat_id = getattr(target, "chat", None)
+    chat_id = chat_id.id if chat_id is not None else None
+    if chat_id is None:
+        # цель — callback
+        chat_id = _cb_chat_id(target)
+        if isinstance(msg, Message):
+            await msg.edit_text(text, reply_markup=keyboards.last_source_filter_keyboard(source), link_preview_options=NO_PREVIEW)
+        else:
+            if target.bot is None:
+                await target.answer("Сообщение недоступно", show_alert=True)
+                return
+            await target.bot.send_message(chat_id=chat_id, text=text, reply_markup=keyboards.last_source_filter_keyboard(source), link_preview_options=NO_PREVIEW)
+    else:
+        # цель — сообщение
+        await target.answer(text, reply_markup=keyboards.last_source_filter_keyboard(source), link_preview_options=NO_PREVIEW)
 
 
 # =====================================================================

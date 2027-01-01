@@ -310,6 +310,172 @@ async def test_backup_command_logic() -> None:
         storage.DB_PATH, config.BASE_DIR, config.ADMIN_CHAT_ID = saved
 
 
+async def test_ai_key_rotation_429() -> None:
+    """Ротация ключей при 429: первый ключ на кулдауне, запрос уходит со второго."""
+    config.GEMINI_API_KEYS = ["rot-key-1", "rot-key-2"]
+    config.AI_API_KEY = ""
+    ai_client.reset_key_pool()
+    pool = ai_client.get_key_pool()
+
+    calls: list = []
+
+    def handler(request: httpx.Request, n: int) -> httpx.Response:
+        calls.append(request)
+        # Первый вызов (key1) — 429, второй (key2) — успех
+        auth = request.headers.get("authorization", "")
+        if auth == "Bearer rot-key-1":
+            return httpx.Response(429, text='{"error": {"message": "quota exceeded", "code": 429}}')
+        return httpx.Response(200, json=ai_response())
+
+    ai_client._transport = httpx.MockTransport(lambda req: handler(req, len(calls)))
+
+    res = await ai_client.evaluate_project("t", "d", "1", project_id="rot-1")
+    assert res.ok and res.fit == "high", res
+    assert len(calls) == 2, f"ожидалось 2 вызова (ротация), got {len(calls)}"
+    # Первый ключ должен быть на кулдауне
+    statuses = {k["masked"]: k for k in pool.all_status()}
+    assert statuses[config.mask_key("rot-key-1")]["on_cooldown"] is True, "первый ключ должен быть на кулдауне"
+    print("test_ai_key_rotation_429 passed")
+
+
+async def test_habr_rss_parsing() -> None:
+    """Парсинг mock-RSS Хабр Карьеры через ElementTree."""
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <item>
+          <title>Разработчик Python Telegram бот</title>
+          <link>https://career.habr.com/vacancy/12345</link>
+          <guid>12345</guid>
+          <description>Нужен бот на aiogram для интернет-магазина.</description>
+          <pubDate>Mon, 02 Jan 2027 12:00:00 +0300</pubDate>
+        </item>
+        <item>
+          <title>Senior Java Architect</title>
+          <link>https://career.habr.com/vacancy/67890</link>
+          <guid>67890</guid>
+          <description>Java бэкенд для энтерпрайза.</description>
+          <pubDate>Mon, 02 Jan 2027 10:00:00 +0300</pubDate>
+        </item>
+      </channel>
+    </rss>"""
+
+    calls: list = []
+
+    def handler(request: httpx.Request, n: int) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, content=rss_xml.encode("utf-8"), headers={"content-type": "application/rss+xml"})
+
+    # Подменем AsyncClient в модуле parser (сохраняем оригинал, чтобы избежать рекурсии)
+    orig_async_client = httpx.AsyncClient
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            self._inner = orig_async_client(transport=httpx.MockTransport(lambda req: handler(req, len(calls))), **kwargs)
+
+        async def __aenter__(self):
+            return self._inner
+
+        async def __aexit__(self, *args):
+            await self._inner.__aexit__(*args)
+
+        async def get(self, url, **kwargs):
+            return await self._inner.get(url, **kwargs)
+
+    parser.httpx.AsyncClient = _MockClient
+    try:
+        res = await parser.fetch_habr_rss()
+        assert res.status == "ok", res.detail
+        ids = [p.id for p in res.projects]
+        assert "habr_12345" in ids, ids
+        assert "habr_67890" in ids, ids
+        py = [p for p in res.projects if p.id == "habr_12345"][0]
+        assert "Python" in py.title or "python" in py.title.lower(), py.title
+        assert py.source == "habr", py.source
+    finally:
+        parser.httpx.AsyncClient = orig_async_client
+    print("test_habr_rss_parsing passed")
+
+
+async def test_hh_vacancies_parsing() -> None:
+    """Парсинг mock-JSON ответа api.hh.ru с зарплатой и area=54."""
+    hh_json = {
+        "items": [
+            {
+                "id": "987654321",
+                "name": "Python разработчик Telegram ботов",
+                "description": "Нужен бот на aiogram, удалённо.",
+                "salary": {"from": 150000, "to": 250000, "currency": "RUR"},
+                "area": {"name": "Красноярск"},
+                "published_at": "2027-01-02T10:00:00+0300",
+                "alternate_url": "https://hh.ru/vacancy/987654321",
+            },
+            {
+                "id": "111222333",
+                "name": "Senior C# .NET разработчик",
+                "description": "Энтерпрайз на C#.",
+                "salary": None,
+                "area": {"name": "Москва"},
+                "published_at": "2027-01-02T09:00:00+0300",
+                "alternate_url": "https://hh.ru/vacancy/111222333",
+            },
+        ]
+    }
+
+    calls: list = []
+
+    def handler(request: httpx.Request, n: int) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(200, json=hh_json)
+
+    # Подменем AsyncClient в модуле parser (сохраняем оригинал, чтобы избежать рекурсии)
+    orig_async_client = httpx.AsyncClient
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            self._inner = orig_async_client(transport=httpx.MockTransport(lambda req: handler(req, len(calls))), **kwargs)
+
+        async def __aenter__(self):
+            return self._inner
+
+        async def __aexit__(self, *args):
+            await self._inner.__aexit__(*args)
+
+        async def get(self, url, **kwargs):
+            return await self._inner.get(url, **kwargs)
+
+    parser.httpx.AsyncClient = _MockClient
+    try:
+        res = await parser.fetch_hh_vacancies()
+        assert res.status == "ok", res.detail
+        ids = [p.id for p in res.projects]
+        assert "hh_987654321" in ids, ids
+        py = [p for p in res.projects if p.id == "hh_987654321"][0]
+        assert py.price_val == 150000, py.price_val
+        assert py.price_text and "150 000" in py.price_text, py.price_text
+        assert py.source == "hh", py.source
+    finally:
+        parser.httpx.AsyncClient = orig_async_client
+    print("test_hh_vacancies_parsing passed")
+
+
+async def test_source_toggle() -> None:
+    """Переключатели источников в user_settings."""
+    chat_id = 555555
+    storage.ensure_user_settings(chat_id)
+    srcs = storage.get_enabled_sources(chat_id)
+    assert srcs == ["kwork", "habr", "hh"], srcs
+    assert storage.toggle_source(chat_id, "hh") is False
+    srcs = storage.get_enabled_sources(chat_id)
+    assert "hh" not in srcs and "kwork" in srcs and "habr" in srcs, srcs
+    assert storage.toggle_source(chat_id, "hh") is True
+    srcs = storage.get_enabled_sources(chat_id)
+    assert "hh" in srcs, srcs
+    print("test_source_toggle passed")
+
+
 async def main() -> None:
     print("Запуск smoke-тестов Kwork Monitor...")
     storage.init_db()
@@ -322,6 +488,10 @@ async def main() -> None:
     test_legacy_schema_and_ai_fields()
     await test_notifier_and_error_card()
     await test_backup_command_logic()
+    await test_ai_key_rotation_429()
+    await test_habr_rss_parsing()
+    await test_hh_vacancies_parsing()
+    await test_source_toggle()
     print("Все smoke-тесты успешно пройдены!")
 
 

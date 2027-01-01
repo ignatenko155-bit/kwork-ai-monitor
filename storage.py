@@ -5,9 +5,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Dict, Any
 
+import config
+
 DB_PATH = Path(__file__).resolve().parent / "seen.db"
 HANDLED = ("sent", "sent_ai_error", "garbage", "skipped")
-COLS = [("budget","TEXT"),("created_at","TEXT"),("url","TEXT"),("status","TEXT DEFAULT 'found'"),("updated_at","TEXT"),("notified","INTEGER DEFAULT 0"),("replied","INTEGER DEFAULT 0"),("description","TEXT"),("ai_score","TEXT"),("ai_fit","TEXT"),("ai_reason","TEXT"),("ai_draft","TEXT"),("ai_verdict","TEXT"),("ai_risk","TEXT"),("ai_draft_reply","TEXT"),("ai_price","TEXT"),("ai_term","TEXT")]
+COLS = [("budget","TEXT"),("created_at","TEXT"),("url","TEXT"),("status","TEXT DEFAULT 'found'"),("updated_at","TEXT"),("notified","INTEGER DEFAULT 0"),("replied","INTEGER DEFAULT 0"),("description","TEXT"),("ai_score","TEXT"),("ai_fit","TEXT"),("ai_reason","TEXT"),("ai_draft","TEXT"),("ai_verdict","TEXT"),("ai_risk","TEXT"),("ai_draft_reply","TEXT"),("ai_price","TEXT"),("ai_term","TEXT"),("source","TEXT DEFAULT 'kwork'")]
 
 def get_db(db_path=None):
     c = sqlite3.connect(db_path if db_path is not None else DB_PATH)
@@ -37,12 +39,29 @@ def init_db(db_path=None):
             filtered INTEGER DEFAULT 0,
             ai_passed INTEGER DEFAULT 0
         )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS ai_keys (
+            key TEXT PRIMARY KEY,
+            source TEXT DEFAULT 'env',
+            cooldown_until TEXT,
+            cooldown_reason TEXT,
+            daily_requests INTEGER DEFAULT 0,
+            last_used TEXT,
+            added_at TEXT,
+            is_active INTEGER DEFAULT 1
+        )""")
         conn.commit()
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(seen)").fetchall()}
         for n, t in COLS:
             if n not in cols:
                 try: conn.execute(f"ALTER TABLE seen ADD COLUMN {n} {t}"); conn.commit()
                 except Exception: pass
+        us_cols = {r["name"] for r in conn.execute("PRAGMA table_info(user_settings)").fetchall()}
+        if "enabled_sources" not in us_cols:
+            try: conn.execute("ALTER TABLE user_settings ADD COLUMN enabled_sources TEXT DEFAULT '{\"kwork\":1,\"habr\":1,\"hh\":1}'"); conn.commit()
+            except Exception: pass
+        if "silent_mode" not in us_cols:
+            try: conn.execute("ALTER TABLE user_settings ADD COLUMN silent_mode INTEGER DEFAULT 0"); conn.commit()
+            except Exception: pass
         conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('paused', '0')")
         conn.commit()
     finally: conn.close()
@@ -57,6 +76,7 @@ def is_handled(pid, db_path=None):
 def mark_seen(p, status="found", notified=0, db_path=None):
     now = datetime.now(timezone.utc).isoformat()
     b = getattr(p, "budget", "") or getattr(p, "price_text", "")
+    source = getattr(p, "source", "kwork") or "kwork"
     conn = get_db(db_path)
     try:
         r = conn.execute("SELECT first_seen, status, notified FROM seen WHERE id = ?", (str(p.id),)).fetchone()
@@ -65,7 +85,7 @@ def mark_seen(p, status="found", notified=0, db_path=None):
             return
         fs = r["first_seen"] if r and r["first_seen"] else now
         d = getattr(p, "description", "") or ""
-        conn.execute("INSERT INTO seen (id, title, url, budget, description, first_seen, status, notified, updated_at) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, url=excluded.url, budget=excluded.budget, description=excluded.description, status=excluded.status, notified=MAX(seen.notified, excluded.notified), updated_at=excluded.updated_at", (str(p.id), getattr(p, "title", ""), getattr(p, "url", ""), b, d, fs, status, notified, now))
+        conn.execute("INSERT INTO seen (id, title, url, budget, description, source, first_seen, status, notified, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, url=excluded.url, budget=excluded.budget, description=excluded.description, source=excluded.source, status=excluded.status, notified=MAX(seen.notified, excluded.notified), updated_at=excluded.updated_at", (str(p.id), getattr(p, "title", ""), getattr(p, "url", ""), b, d, source, fs, status, notified, now))
         conn.commit()
     finally: conn.close()
 
@@ -232,7 +252,7 @@ def get_user_settings(chat_id: int, db_path=None) -> dict:
 def set_user_setting(chat_id: int, key: str, value, db_path=None) -> None:
     """Сохраняет одно поле настроек (ключевые списки сериализуются в JSON)."""
     ensure_user_settings(chat_id, db_path)
-    if key in ("include_keywords", "exclude_keywords") and isinstance(value, (list, tuple)):
+    if key in ("include_keywords", "exclude_keywords", "enabled_sources") and isinstance(value, (list, tuple)):
         value = json.dumps(list(value), ensure_ascii=False)
     conn = get_db(db_path)
     try:
@@ -304,5 +324,326 @@ def set_replied(pid, value: int = 1, db_path=None) -> None:
     try:
         conn.execute("UPDATE seen SET replied = ? WHERE id = ?", (1 if value else 0, str(pid)))
         conn.commit()
+    finally:
+        conn.close()
+
+
+# =====================================================================
+# Пул ключей ИИ (таблица ai_keys)
+# =====================================================================
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def list_ai_keys(db_path=None) -> list[dict]:
+    """Возвращает все ключи из пула с маской, статусом и счётчиком запросов."""
+    conn = get_db(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT key, source, cooldown_until, cooldown_reason, daily_requests, last_used, added_at, is_active FROM ai_keys ORDER BY added_at"
+        ).fetchall()
+    finally:
+        conn.close()
+    result = []
+    now = datetime.now(timezone.utc)
+    for r in rows:
+        key = r["key"]
+        masked = config.mask_key(key) if key else "***"
+        cooldown_until = r["cooldown_until"]
+        on_cooldown = False
+        if cooldown_until:
+            try:
+                on_cooldown = datetime.fromisoformat(cooldown_until) > now
+            except Exception:
+                on_cooldown = False
+        status = "Кулдаун до " + cooldown_until[11:16] if on_cooldown else ("Активен" if r["is_active"] else "Выключен")
+        result.append({
+            "key": key,
+            "masked": masked,
+            "source": r["source"] or "env",
+            "status": status,
+            "cooldown_until": cooldown_until,
+            "cooldown_reason": r["cooldown_reason"] or "",
+            "daily_requests": int(r["daily_requests"] or 0),
+            "last_used": r["last_used"],
+            "added_at": r["added_at"],
+            "is_active": bool(r["is_active"]),
+            "on_cooldown": on_cooldown,
+        })
+    return result
+
+
+def add_ai_key(key: str, source: str = "user", db_path=None) -> bool:
+    """Добавляет ключ в пул, если его ещё нет. Возвращает True если добавлен."""
+    key = (key or "").strip()
+    if not key:
+        return False
+    conn = get_db(db_path)
+    try:
+        r = conn.execute("SELECT key FROM ai_keys WHERE key = ?", (key,)).fetchone()
+        if r:
+            return False
+        conn.execute(
+            "INSERT INTO ai_keys (key, source, added_at, is_active) VALUES (?, ?, ?, 1)",
+            (key, source, _now_iso()),
+        )
+        conn.commit()
+        return True
+    finally:
+        conn.close()
+
+
+def remove_ai_key(key: str, db_path=None) -> bool:
+    """Удаляет ключ из пула. Возвращает True если удалён."""
+    key = (key or "").strip()
+    if not key:
+        return False
+    conn = get_db(db_path)
+    try:
+        cur = conn.execute("DELETE FROM ai_keys WHERE key = ?", (key,))
+        conn.commit()
+        return cur.rowcount > 0
+    finally:
+        conn.close()
+
+
+def set_key_cooldown(key: str, seconds: int, reason: str, db_path=None) -> None:
+    """Ставит ключ на кулдаун на указанное количество секунд."""
+    key = (key or "").strip()
+    if not key:
+        return
+    until = datetime.now(timezone.utc) + __import__("datetime").timedelta(seconds=seconds)
+    conn = get_db(db_path)
+    try:
+        conn.execute(
+            "UPDATE ai_keys SET cooldown_until = ?, cooldown_reason = ? WHERE key = ?",
+            (until.isoformat(), reason, key),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def reset_ai_cooldowns(db_path=None) -> int:
+    """Сбрасывает все кулдауны ключей. Возвращает число сброшенных."""
+    conn = get_db(db_path)
+    try:
+        cur = conn.execute("UPDATE ai_keys SET cooldown_until = NULL, cooldown_reason = NULL WHERE cooldown_until IS NOT NULL")
+        conn.commit()
+        return cur.rowcount
+    finally:
+        conn.close()
+
+
+def increment_key_usage(key: str, db_path=None) -> None:
+    """Инкрементирует счётчик запросов за сутки и время последнего использования ключа."""
+    key = (key or "").strip()
+    if not key:
+        return
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    conn = get_db(db_path)
+    try:
+        r = conn.execute("SELECT key FROM ai_keys WHERE key = ?", (key,)).fetchone()
+        if not r:
+            # ключ из .env, которого нет в таблице — регистрируем лениво
+            conn.execute(
+                "INSERT OR IGNORE INTO ai_keys (key, source, added_at, is_active, daily_requests, last_used) VALUES (?, 'env', ?, 1, 0, ?)",
+                (key, _now_iso(), _now_iso()),
+            )
+        conn.execute("UPDATE ai_keys SET daily_requests = daily_requests + 1, last_used = ? WHERE key = ?", (_now_iso(), key))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_key_daily_requests(key: str, db_path=None) -> int:
+    """Возвращает число запросов ключа за сегодня."""
+    key = (key or "").strip()
+    if not key:
+        return 0
+    conn = get_db(db_path)
+    try:
+        r = conn.execute("SELECT daily_requests FROM ai_keys WHERE key = ?", (key,)).fetchone()
+        return int(r["daily_requests"] or 0) if r else 0
+    finally:
+        conn.close()
+
+
+def get_active_keys(db_path=None) -> list[str]:
+    """Возвращает список активных (не на кулдауне) ключей из БД в порядке добавления."""
+    now = datetime.now(timezone.utc)
+    conn = get_db(db_path)
+    try:
+        rows = conn.execute("SELECT key, cooldown_until, is_active FROM ai_keys WHERE is_active = 1 ORDER BY added_at").fetchall()
+    finally:
+        conn.close()
+    active = []
+    for r in rows:
+        cu = r["cooldown_until"]
+        if cu:
+            try:
+                if datetime.fromisoformat(cu) > now:
+                    continue
+            except Exception:
+                pass
+        active.append(r["key"])
+    return active
+
+
+# =====================================================================
+# Источники и тихий режим (user_settings)
+# =====================================================================
+
+def _json_default_list(val, default):
+    try:
+        v = json.loads(val) if val else None
+        return v if isinstance(v, list) else default
+    except Exception:
+        return default
+
+
+def _json_default_dict(val, default):
+    try:
+        v = json.loads(val) if val else None
+        return v if isinstance(v, dict) else default
+    except Exception:
+        return default
+
+
+def get_enabled_sources(chat_id: int, db_path=None) -> list[str]:
+    """Возвращает список включённых источников для пользователя (по умолчанию все)."""
+    ensure_user_settings(chat_id, db_path)
+    conn = get_db(db_path)
+    try:
+        r = conn.execute("SELECT enabled_sources FROM user_settings WHERE chat_id = ?", (chat_id,)).fetchone()
+    finally:
+        conn.close()
+    if not r:
+        return ["kwork", "habr", "hh"]
+    val = _json_default_dict(r["enabled_sources"], {}) if False else _json_default_list(r["enabled_sources"], ["kwork", "habr", "hh"])
+    # Поддерживаем и dict-формат {"kwork":1,...}, и список ["kwork","habr","hh"]
+    if isinstance(val, dict):
+        return [k for k, v in val.items() if v]
+    return [s for s in val if s in ("kwork", "habr", "hh")] or ["kwork", "habr", "hh"]
+
+
+def set_enabled_sources(chat_id: int, sources: list[str], db_path=None) -> None:
+    """Сохраняет список включённых источников."""
+    ensure_user_settings(chat_id, db_path)
+    sources = [s for s in sources if s in ("kwork", "habr", "hh")] or ["kwork", "habr", "hh"]
+    set_user_setting(chat_id, "enabled_sources", sources, db_path)
+
+
+def toggle_source(chat_id: int, source: str, db_path=None) -> bool:
+    """Переключает один источник. Возвращает новое состояние (True=вкл)."""
+    srcs = set(get_enabled_sources(chat_id, db_path))
+    if source in srcs:
+        srcs.discard(source)
+    else:
+        srcs.add(source)
+    set_enabled_sources(chat_id, sorted(srcs), db_path)
+    return source in srcs
+
+
+def get_silent_mode(chat_id: int, db_path=None) -> bool:
+    """Возвращает состояние тихого/ночного режима (отключение звука уведомлений)."""
+    ensure_user_settings(chat_id, db_path)
+    conn = get_db(db_path)
+    try:
+        r = conn.execute("SELECT silent_mode FROM user_settings WHERE chat_id = ?", (chat_id,)).fetchone()
+    finally:
+        conn.close()
+    if not r:
+        return False
+    return bool(int(r["silent_mode"] or 0))
+
+
+def set_silent_mode(chat_id: int, enabled: bool, db_path=None) -> None:
+    """Включает/выключает тихий режим."""
+    ensure_user_settings(chat_id, db_path)
+    set_user_setting(chat_id, "silent_mode", 1 if enabled else 0, db_path)
+
+
+# =====================================================================
+# Статистика по источникам за сегодня
+# =====================================================================
+
+def increment_source_stat(chat_id: int, source: str, field: str, amount: int = 1, db_path=None) -> None:
+    """Инкрементирует счётчик по источнику за сегодня (field: checked/filtered/ai_passed)."""
+    if field not in ("checked", "filtered", "ai_passed"):
+        return
+    today = _today()
+    conn = get_db(db_path)
+    try:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS source_stats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
+                source TEXT,
+                date TEXT,
+                checked INTEGER DEFAULT 0,
+                filtered INTEGER DEFAULT 0,
+                ai_passed INTEGER DEFAULT 0,
+                UNIQUE(chat_id, source, date)
+            )"""
+        )
+        r = conn.execute("SELECT id FROM source_stats WHERE chat_id = ? AND source = ? AND date = ?", (chat_id, source, today)).fetchone()
+        if r:
+            conn.execute(f"UPDATE source_stats SET {field} = {field} + ? WHERE id = ?", (amount, r["id"]))
+        else:
+            conn.execute("INSERT INTO source_stats (chat_id, source, date, checked, filtered, ai_passed) VALUES (?, ?, ?, 0, 0, 0)", (chat_id, source, today))
+            conn.execute(f"UPDATE source_stats SET {field} = ? WHERE chat_id = ? AND source = ? AND date = ?", (amount, chat_id, source, today))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def get_source_stats(chat_id: int, db_path=None) -> dict:
+    """Возвращает статистику по источникам за сегодня."""
+    today = _today()
+    conn = get_db(db_path)
+    try:
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS source_stats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                chat_id INTEGER,
+                source TEXT,
+                date TEXT,
+                checked INTEGER DEFAULT 0,
+                filtered INTEGER DEFAULT 0,
+                ai_passed INTEGER DEFAULT 0,
+                UNIQUE(chat_id, source, date)
+            )"""
+        )
+        rows = conn.execute("SELECT source, checked, filtered, ai_passed FROM source_stats WHERE chat_id = ? AND date = ?", (chat_id, today)).fetchall()
+    finally:
+        conn.close()
+    result = {}
+    for r in rows:
+        result[r["source"]] = {"checked": int(r["checked"] or 0), "filtered": int(r["filtered"] or 0), "ai_passed": int(r["ai_passed"] or 0)}
+    return result
+
+
+def get_projects_by_source(source: str, limit: int = 20, db_path=None) -> list[dict]:
+    """Возвращает последние проекты по источнику для /last."""
+    conn = get_db(db_path)
+    try:
+        rows = conn.execute(
+            "SELECT id, title, url, budget, source, status, ai_fit, ai_verdict, ai_reason, updated_at FROM seen WHERE source = ? ORDER BY first_seen DESC LIMIT ?",
+            (source, limit),
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
+
+def count_by_source_today(source: str, db_path=None) -> int:
+    """Считает проекты по источнику за сегодня."""
+    dt = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    conn = get_db(db_path)
+    try:
+        r = conn.execute("SELECT COUNT(*) as cnt FROM seen WHERE source = ? AND first_seen LIKE ?", (source, f"{dt}%")).fetchone()
+        return int(r["cnt"] or 0) if r else 0
     finally:
         conn.close()

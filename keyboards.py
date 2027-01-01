@@ -16,9 +16,12 @@ def main_reply_keyboard(is_active: bool) -> ReplyKeyboardMarkup:
     toggle_text = "⏸ Пауза" if is_active else "▶️ Старт"
     return ReplyKeyboardMarkup(
         keyboard=[
-            [KeyboardButton(text=toggle_text), KeyboardButton(text="🔍 Фильтры (Слова / Бюджет)")],
+            [KeyboardButton(text=toggle_text), KeyboardButton(text="🚀 Проверить сейчас")],
+            [KeyboardButton(text="🌐 Источники"), KeyboardButton(text="🔑 API-ключи ИИ")],
+            [KeyboardButton(text="📋 Свежие находки"), KeyboardButton(text="🤫 Тихий режим")],
+            [KeyboardButton(text="🔍 Фильтры (Слова / Бюджет)"), KeyboardButton(text="📊 Статистика суток")],
             [KeyboardButton(text="🛠 Мой стек (Промпт)"), KeyboardButton(text="🎛 Порог оценки ИИ")],
-            [KeyboardButton(text="📊 Статистика")],
+            [KeyboardButton(text="💾 Бэкап")],
         ],
         resize_keyboard=True,
         input_field_placeholder="Выберите пункт меню…",
@@ -94,5 +97,80 @@ def card_keyboard(project_url: str, project_id: str, replied: bool = False) -> I
                 InlineKeyboardButton(text="🚫 В минус-слова", callback_data=f"card:minus:{project_id}"),
                 InlineKeyboardButton(text=reply_text, callback_data=f"card:replied:{project_id}"),
             ],
+        ]
+    )
+
+
+# =====================================================================
+# Подменю источников (вкл/выкл по отдельности)
+# =====================================================================
+
+SOURCE_LABELS = {
+    "kwork": "Kwork",
+    "habr": "Хабр Карьера",
+    "hh": "hh.ru",
+}
+
+def sources_menu_keyboard(enabled_sources: list[str]) -> InlineKeyboardMarkup:
+    rows = []
+    for src in ("kwork", "habr", "hh"):
+        mark = "✅" if src in enabled_sources else "❌"
+        rows.append([InlineKeyboardButton(
+            text=f"{mark} {SOURCE_LABELS[src]}",
+            callback_data=f"source:toggle:{src}",
+        )])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# =====================================================================
+# Подменю ключей ИИ (пул и статус)
+# =====================================================================
+
+def ai_keys_menu_keyboard(keys: list[dict]) -> InlineKeyboardMarkup:
+    rows = []
+    for k in keys[:10]:
+        status_short = "Активен" if k["is_active"] and not k["on_cooldown"] else ("Кулдаун" if k["on_cooldown"] else "Выкл")
+        rows.append([InlineKeyboardButton(
+            text=f"{k['masked']} · {status_short} · {k['daily_requests']} запросов",
+            callback_data="noop",
+        )])
+    rows.append([InlineKeyboardButton(text="➕ Добавить ключ", callback_data="ai:key:add")])
+    rows.append([InlineKeyboardButton(text="🔄 Сбросить кулдауны", callback_data="ai:key:reset")])
+    rows.append([InlineKeyboardButton(text="🧪 Тест ключей", callback_data="ai:key:test")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# =====================================================================
+# Фильтр /last по источнику
+# =====================================================================
+
+def last_source_filter_keyboard(current: str = "all") -> InlineKeyboardMarkup:
+    labels = {
+        "all": "Все",
+        "kwork": "Kwork",
+        "habr": "Хабр",
+        "hh": "hh.ru",
+    }
+    rows = []
+    for src, label in (("all", "Все"), ("kwork", "Kwork"), ("habr", "Хабр"), ("hh", "hh.ru")):
+        mark = " ✅" if src == current else ""
+        rows.append([InlineKeyboardButton(text=f"{label}{mark}", callback_data=f"last:src:{src}")])
+    rows.append([InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back:menu")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# =====================================================================
+# Тихий / ночной режим
+# =====================================================================
+
+def silent_mode_keyboard(enabled: bool) -> InlineKeyboardMarkup:
+    state_text = "Выключить тихий режим" if enabled else "Включить тихий режим"
+    mark = " ✅" if enabled else ""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=f"🤫 Тихий режим{mark}", callback_data="silent:toggle")],
+            [InlineKeyboardButton(text="⬅️ Назад в меню", callback_data="back:menu")],
         ]
     )

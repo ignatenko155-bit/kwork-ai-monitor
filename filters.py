@@ -90,6 +90,24 @@ def check_filters(p: Project, flt: dict, min_budget: int | None = None) -> tuple
         except (TypeError, ValueError):
             pass
     text = f"{title} {descr}".lower()
+
+    # --- Детерминированный пре-фильтр для вакансий Хабр Карьера и hh.ru ---
+    source = getattr(p, "source", "kwork") or "kwork"
+    if source in ("habr", "hh"):
+        # Старшие позиции — отсеиваем, если в тексте нет профильного стека Python/AI/QA/Frontend
+        senior_markers = ("senior", "lead", "тимлид", "техлид", "руководитель", "cto", "architect")
+        if any(m in text for m in senior_markers):
+            profile_stack = ("python", "питон", "ai", "ии", "qa", "тестир", "фронтенд", "frontend", "бот", "телеграм", "скрипт", "автоматиз")
+            if not any(ps in text for ps in profile_stack):
+                return False, f"{GARBAGE}: старшая позиция без профильного стека Python/AI/QA/Frontend"
+        # Непрофильные стеки — отсеиваем, если нет профильного совпадения
+        offstack_markers = ("1с", "1c", "java", "c#", ".net", "php", "golang", "c++", "cpp")
+        found_offstack = [m for m in offstack_markers if m in text]
+        if found_offstack:
+            profile_stack = ("python", "питон", "ai", "ии", "qa", "тестир", "фронтенд", "frontend", "бот", "телеграм", "скрипт", "автоматиз")
+            if not any(ps in text for ps in profile_stack):
+                return False, f"{GARBAGE}: непрофильный стек ({', '.join(found_offstack)})"
+
     for ex in _keyword_list(flt.get("exclude_keywords")):
         ex_clean = ex.lower()
         if _stop_word_found(ex_clean, text):

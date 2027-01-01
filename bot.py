@@ -35,14 +35,15 @@ async def run_monitor(bot: Bot) -> None:
     if not s["is_active"] or storage.is_paused():
         return
 
+    enabled_sources = storage.get_enabled_sources(chat_id)
     now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     storage.set_meta("last_check_at", now_str)
     storage.set_meta("last_status", "проверка...")
     storage.set_meta("last_detail", "")
 
     try:
-        res = await parser.fetch_projects(config.kwork_urls(), config.KWORK_COOKIE)
-        if res.status != "ok":
+        res = await parser.fetch_all_sources(enabled_sources, config.KWORK_COOKIE)
+        if res.status == "error" and not res.projects:
             storage.set_meta("last_status", f"ошибка: {res.status}")
             storage.set_meta("last_detail", str(res.detail))
             return
@@ -52,11 +53,18 @@ async def run_monitor(bot: Bot) -> None:
         storage.set_meta("last_detail", f"найдено {len(projects)}")
 
         filters_cfg = config.load_filters()
+        counts = {"checked": 0, "filtered": 0, "ai_passed": 0}
+        src_counts = {src: {"checked": 0, "filtered": 0, "ai_passed": 0} for src in enabled_sources}
+
         for p in reversed(projects):
+            source = getattr(p, "source", "kwork")
             if storage.is_handled(p.id):
                 continue
 
             user_settings.increment_stat(chat_id, "checked", 1)
+            counts["checked"] += 1
+            src_counts.setdefault(source, {"checked": 0, "filtered": 0, "ai_passed": 0})
+            src_counts[source]["checked"] += 1
 
             try:
                 ok_filter, filter_reason = check_filters(p, filters_cfg, min_budget=s["min_budget"])
@@ -64,6 +72,9 @@ async def run_monitor(bot: Bot) -> None:
                 if not ok_filter:
                     storage.mark_seen(p, status="garbage", notified=1)
                     user_settings.increment_stat(chat_id, "filtered", 1)
+                    counts["filtered"] += 1
+                    src_counts[source]["filtered"] += 1
+                    storage.increment_source_stat(chat_id, source, "filtered", 1)
                     continue
 
                 priority = is_priority(filter_reason)
@@ -105,6 +116,9 @@ async def run_monitor(bot: Bot) -> None:
                     continue
 
                 user_settings.increment_stat(chat_id, "ai_passed", 1)
+                counts["ai_passed"] += 1
+                src_counts[source]["ai_passed"] += 1
+                storage.increment_source_stat(chat_id, source, "ai_passed", 1)
 
                 card_text = notifier.format_project_card(p, ai_res, priority=priority and ai_res.fit != "low")
                 reply_markup = notifier.get_card_keyboard(p.url, str(p.id), replied=False)
@@ -114,7 +128,8 @@ async def run_monitor(bot: Bot) -> None:
                         chat_id=config.ADMIN_CHAT_ID,
                         text=card_text,
                         reply_markup=reply_markup,
-                        link_preview_options=NO_PREVIEW
+                        link_preview_options=NO_PREVIEW,
+                        disable_notification=s.get("silent_mode", False),
                     )
                     status_final = "sent" if ai_res.ok else "sent_ai_error"
                     storage.mark_seen(p, status=status_final, notified=1)
@@ -125,10 +140,19 @@ async def run_monitor(bot: Bot) -> None:
                 logger.exception(f"Ошибка обработки проекта {p.id}")
                 continue
 
+        # Сохраняем статистику по источникам за сегодня
+        for src, c in src_counts.items():
+            storage.increment_source_stat(chat_id, src, "checked", c["checked"])
+            storage.increment_source_stat(chat_id, src, "filtered", c["filtered"])
+            storage.increment_source_stat(chat_id, src, "ai_passed", c["ai_passed"])
+
+        return {"checked": counts["checked"], "filtered": counts["filtered"], "ai_passed": counts["ai_passed"], "src_counts": src_counts}
+
     except Exception as e:
         storage.set_meta("last_status", "ошибка цикла")
         storage.set_meta("last_detail", str(e))
         logger.exception("Monitor loop error")
+        return None
 
 async def monitor_loop(bot: Bot) -> None:
     while True:

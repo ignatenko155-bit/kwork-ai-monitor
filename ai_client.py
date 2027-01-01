@@ -1,8 +1,9 @@
-"""Клиент ИИ для оценки заказов с ретраями, кэшем и лимитами."""
+"""Клиент ИИ для оценки заказов с ретраями, кэшем, лимитами и пулом ключей с ротацией."""
 from __future__ import annotations
 import json, logging, asyncio, hashlib
-from dataclasses import dataclass
-from typing import Optional
+from dataclasses import dataclass, field
+from typing import Optional, List
+from datetime import datetime, timezone, timedelta
 import httpx
 import config
 import storage
@@ -11,6 +12,11 @@ logger = logging.getLogger(__name__)
 
 RETRY_DELAYS: tuple[float, ...] = (1.0, 3.0)
 RETRYABLE_STATUSES: tuple[int, ...] = (408, 409, 429)
+
+# Ошибки квоты/лимита, по которым ключ отправляется на кулдаун
+QUOTA_ERROR_MARKERS = ("429", "RESOURCE_EXHAUSTED", "quota", "rate limit", "rate_limit")
+COOLDOWN_SHORT_SEC = 60      # минутная ошибка
+COOLDOWN_LONG_SEC = 3600     # суточная ошибка
 
 SYSTEM_PROMPT_PREFIX = """Ты — Илья, начинающий русскоязычный фрилансер-разработчик на Kwork.
 Твоя задача — проанализировать заказ клиента и составить качественный отклик.
@@ -123,11 +129,197 @@ def result_from_json(data: dict) -> AIResult:
         warning=warning
     )
 
+class AIKey:
+    """Одна запись ключа в пуле с состоянием кулдауна и счётчиком запросов."""
+    def __init__(self, key: str, source: str = "env"):
+        self.key = key
+        self.source = source
+        self.cooldown_until: Optional[datetime] = None
+        self.cooldown_reason: str = ""
+        self.daily_requests: int = 0
+        self.last_used: Optional[datetime] = None
+        self.is_active: bool = True
+
+    @property
+    def masked(self) -> str:
+        return config.mask_key(self.key)
+
+    @property
+    def on_cooldown(self) -> bool:
+        if not self.cooldown_until:
+            return False
+        return datetime.now(timezone.utc) < self.cooldown_until
+
+    @property
+    def status_text(self) -> str:
+        if not self.is_active:
+            return "Выключен"
+        if self.on_cooldown:
+            return f"Кулдаун до {self.cooldown_until.strftime('%H:%M')}"
+        return "Активен"
+
+    def set_cooldown(self, seconds: int, reason: str) -> None:
+        self.cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        self.cooldown_reason = reason
+
+
+class KeyPool:
+    """Пул ключей с ротацией, фоллбэком и кулдаунами."""
+    def __init__(self):
+        self._keys: List[AIKey] = []
+        self._index = 0
+
+    def load_from_config(self) -> None:
+        """Загружает ключи из config.GEMINI_API_KEYS (объединение с AI_API_KEY без дублей)."""
+        seen: set[str] = set()
+        keys: List[str] = []
+        # Сначала ключи из пула GEMINI_API_KEYS (там уже объединены env-ключи)
+        for k in config.GEMINI_API_KEYS:
+            if k and k not in seen:
+                seen.add(k)
+                keys.append(k)
+        # Резерв: одиночный AI_API_KEY (на случай если config не объединил)
+        if config.AI_API_KEY and config.AI_API_KEY not in seen:
+            keys.append(config.AI_API_KEY)
+        self._keys = [AIKey(k, source="env") for k in keys]
+        self._index = 0
+        logger.info("Пул ключей ИИ загружен: %d ключ(ей)", len(self._keys))
+
+    def load_from_db(self, db_path=None) -> None:
+        """Доливает пользовательские ключи из таблицы ai_keys без дублей."""
+        try:
+            rows = storage.list_ai_keys(db_path=db_path)
+        except Exception as e:
+            logger.warning("Не удалось загрузить ключи из БД: %s", e)
+            return
+        seen = {k.key for k in self._keys}
+        added = 0
+        for row in rows:
+            key = row["key"]
+            if not key or key in seen:
+                continue
+            k = AIKey(key, source=row.get("source") or "user")
+            k.is_active = bool(row.get("is_active", 1))
+            if row.get("cooldown_until"):
+                try:
+                    k.cooldown_until = datetime.fromisoformat(row["cooldown_until"])
+                except Exception:
+                    pass
+            k.cooldown_reason = row.get("cooldown_reason") or ""
+            k.daily_requests = int(row.get("daily_requests") or 0)
+            self._keys.append(k)
+            seen.add(key)
+            added += 1
+        if added:
+            logger.info("Из БД подключено ключей: %d", added)
+
+    def available_keys(self) -> List[AIKey]:
+        """Ключи, которые сейчас можно использовать (не на кулдауне и активные)."""
+        return [k for k in self._keys if k.is_active and not k.on_cooldown]
+
+    def next_key(self) -> Optional[AIKey]:
+        """Возвращает следующий доступный ключ по кругу (ротация)."""
+        avail = self.available_keys()
+        if not avail:
+            return None
+        key = avail[self._index % len(avail)]
+        self._index += 1
+        return key
+
+    def mark_cooldown(self, key: str, seconds: int, reason: str) -> None:
+        """Ставит ключ на кулдаун."""
+        for k in self._keys:
+            if k.key == key:
+                k.set_cooldown(seconds, reason)
+                logger.warning("Ключ %s на кулдауне %s сек (%s)", k.masked, seconds, reason)
+                return
+
+    def record_usage(self, key: str) -> None:
+        """Фиксирует использование ключа (счётчик + время)."""
+        for k in self._keys:
+            if k.key == key:
+                k.daily_requests = int(k.daily_requests or 0) + 1
+                k.last_used = datetime.now(timezone.utc)
+                try:
+                    storage.increment_key_usage(key)
+                except Exception:
+                    pass
+                return
+
+    def all_status(self) -> list[dict]:
+        """Статус всех ключей для UI."""
+        return [
+            {
+                "masked": k.masked,
+                "source": k.source,
+                "status": k.status_text,
+                "daily_requests": int(k.daily_requests or 0),
+                "last_used": k.last_used.isoformat() if k.last_used else None,
+                "is_active": k.is_active,
+                "on_cooldown": k.on_cooldown,
+            }
+            for k in self._keys
+        ]
+
+    def reset_cooldowns(self) -> int:
+        """Сбрасывает все кулдауны. Возвращает число сброшенных."""
+        count = 0
+        for k in self._keys:
+            if k.cooldown_until is not None:
+                k.cooldown_until = None
+                k.cooldown_reason = ""
+                count += 1
+        try:
+            storage.reset_ai_cooldowns()
+        except Exception:
+            pass
+        return count
+
+    async def test_key(self, key: str, user_stack: str = "") -> dict:
+        """Пробный пинг одного ключа. Возвращает {ok, error}."""
+        try:
+            res = await evaluate_project("Тест ключа", "Проверка доступности ключа API.", "", project_id="", user_stack=user_stack)
+            return {"ok": res.ok, "error": res.error or ""}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+
+    async def test_all_keys(self, user_stack: str = "") -> list[dict]:
+        """Пробный пинг всех ключей пула."""
+        results = []
+        for k in self._keys:
+            res = await self.test_key(k.key, user_stack=user_stack)
+            results.append({"masked": k.masked, "source": k.source, "ok": res.get("ok", False), "error": res.get("error", "")})
+        return results
+
+
 _transport = None
+
 
 def reset_client() -> None:
     global _transport
     _transport = None
+
+
+_key_pool: Optional[KeyPool] = None
+
+
+def get_key_pool() -> KeyPool:
+    global _key_pool
+    if _key_pool is None:
+        _key_pool = KeyPool()
+        _key_pool.load_from_config()
+        _key_pool.load_from_db()
+    return _key_pool
+
+
+def reset_key_pool() -> None:
+    global _key_pool
+    _key_pool = None
+
+
+def _is_quota_error(resp_status: int, resp_text: str, exc: Optional[Exception] = None) -> bool:
+    text = f"{resp_status} {(resp_text or '')} {(str(exc) or '')}".lower()
+    return any(marker.lower() in text for marker in QUOTA_ERROR_MARKERS)
 
 def _parse_ai_content(content: str) -> dict | None:
     text = (content or "").strip()
@@ -146,20 +338,69 @@ def _parse_ai_content(content: str) -> dict | None:
         return None
     return data if isinstance(data, dict) else None
 
+async def _try_key(api_key: str, client_kwargs: dict, url: str, model: str, payload: dict) -> tuple[Optional[AIResult], Optional[str], bool]:
+    """Выполняет один запрос к LLM по конкретному ключу.
+    Возвращает (result_or_None, error_text, is_quota_error).
+    """
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json"
+    }
+    total_attempts = 1 + len(RETRY_DELAYS)
+    last_err = ""
+    for attempt in range(total_attempts):
+        if attempt > 0:
+            await asyncio.sleep(RETRY_DELAYS[attempt - 1])
+        try:
+            async with httpx.AsyncClient(**client_kwargs) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+        except (httpx.RequestError, httpx.TimeoutException) as e:
+            last_err = f"{type(e).__name__}: {e}"
+            continue
+
+        if resp.status_code != 200:
+            txt = resp.text[:150]
+            if _is_quota_error(resp.status_code, txt):
+                return None, f"HTTP {resp.status_code}: {txt}", True
+            if resp.status_code in RETRYABLE_STATUSES or resp.status_code >= 500:
+                last_err = f"HTTP {resp.status_code}"
+                continue
+            return AIResult(ok=False, error=f"HTTP {resp.status_code}: {txt}"), None, False
+
+        try:
+            data = resp.json()
+            content = data["choices"][0]["message"]["content"]
+        except Exception as e:
+            last_err = f"Некорректный ответ API: {type(e).__name__}"
+            continue
+
+        parsed = _parse_ai_content(content)
+        if parsed is None:
+            last_err = "Пустой или невалидный JSON от ИИ"
+            continue
+
+        return result_from_json(parsed), None, False
+
+    return None, last_err or "Unknown AI error", False
+
+
 async def evaluate_project(title: str, description: str, budget: str = "", project_id: str = "", user_stack: str = "") -> AIResult:
     if not config.AI_ENABLED:
         return AIResult(ok=False, error="ИИ отключен в конфигурации")
-        
-    api_key = config.AI_API_KEY
-    if not api_key:
-        return AIResult(ok=False, error="Нет API ключа")
+
+    pool = get_key_pool()
+    if not pool._keys:
+        pool.load_from_config()
+        pool.load_from_db()
+    if not pool._keys:
+        return AIResult(ok=False, error="Нет API ключей в пуле (задайте GEMINI_API_KEYS / AI_API_KEY в .env или добавьте через меню)")
 
     if config.AI_DAILY_LIMIT > 0:
-        used = storage.get_today_ai_calls_count()
-        if used >= config.AI_DAILY_LIMIT:
+        total_used = sum(int(k.daily_requests or 0) for k in pool._keys)
+        if total_used >= config.AI_DAILY_LIMIT:
             return AIResult(
                 ok=False,
-                error=f"Превышен дневной лимит вызовов ИИ ({used}/{config.AI_DAILY_LIMIT})",
+                error=f"Превышен дневной лимит вызовов ИИ ({total_used}/{config.AI_DAILY_LIMIT})",
                 limit_reached=True,
             )
 
@@ -177,11 +418,6 @@ async def evaluate_project(title: str, description: str, budget: str = "", proje
     base_url = config.AI_BASE_URL.rstrip("/")
     url = f"{base_url}/chat/completions"
     model = config.AI_MODEL
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Content-Type": "application/json"
-    }
 
     payload = {
         "model": model,
@@ -203,39 +439,33 @@ async def evaluate_project(title: str, description: str, budget: str = "", proje
     elif config.AI_USE_PROXY and config.PROXY_URL:
         client_kwargs["proxy"] = config.PROXY_URL
 
-    total_attempts = 1 + len(RETRY_DELAYS)
+    # Ротация по ключам с фоллбэком при 429/квоте
+    tried_keys: set[str] = set()
     last_err = ""
-    for attempt in range(total_attempts):
-        if attempt > 0:
-            await asyncio.sleep(RETRY_DELAYS[attempt - 1])
-        try:
-            async with httpx.AsyncClient(**client_kwargs) as client:
-                resp = await client.post(url, headers=headers, json=payload)
-        except (httpx.RequestError, httpx.TimeoutException) as e:
-            last_err = f"{type(e).__name__}: {e}"
+    while True:
+        key_obj = pool.next_key()
+        if key_obj is None or key_obj.key in tried_keys:
+            break
+        tried_keys.add(key_obj.key)
+
+        res, err, is_quota = await _try_key(key_obj.key, client_kwargs, url, model, payload)
+        if res is not None and res.ok:
+            pool.record_usage(key_obj.key)
+            if project_id:
+                storage.cache_set(project_id, content_hash, {
+                    "fit": res.fit, "reason": res.reason, "draft": res.draft,
+                    "price": res.price, "term": res.term, "verdict": res.verdict,
+                })
+            return res
+        if is_quota:
+            # Ключ на кулдаун: 60 сек при минутной, 1 час при суточной
+            seconds = COOLDOWN_LONG_SEC if ("суточ" in (err or "").lower() or "daily" in (err or "").lower()) else COOLDOWN_SHORT_SEC
+            pool.mark_cooldown(key_obj.key, seconds, err or "quota/rate limit")
+            last_err = err or f"ключ {key_obj.masked} исчерпан квоту"
+            logger.warning("Ключ %s на кулдаун %s сек: %s", key_obj.masked, seconds, last_err)
             continue
+        # Не-квота ошибка — пробуем следующий ключ, но не ставим на кулдаун
+        last_err = err or f"ключ {key_obj.masked} вернул ошибку"
+        continue
 
-        if resp.status_code in RETRYABLE_STATUSES or resp.status_code >= 500:
-            last_err = f"HTTP {resp.status_code}"
-            continue
-        if resp.status_code != 200:
-            return AIResult(ok=False, error=f"HTTP {resp.status_code}: {resp.text[:150]}")
-
-        try:
-            data = resp.json()
-            content = data["choices"][0]["message"]["content"]
-        except Exception as e:
-            last_err = f"Некорректный ответ API: {type(e).__name__}"
-            continue
-
-        parsed = _parse_ai_content(content)
-        if parsed is None:
-            last_err = "Пустой или невалидный JSON от ИИ"
-            continue
-
-        if project_id:
-            storage.cache_set(project_id, content_hash, parsed)
-
-        return result_from_json(parsed)
-
-    return AIResult(ok=False, error=last_err or "Unknown AI error")
+    return AIResult(ok=False, error=last_err or "Все ключи пула исчерпаны")

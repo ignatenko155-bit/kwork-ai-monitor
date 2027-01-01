@@ -23,6 +23,12 @@ FIT_LABELS = {
     "low": "LOW"
 }
 
+SOURCE_BADGES = {
+    "kwork": "🟢 Kwork",
+    "habr": "🟣 Хабр Карьера",
+    "hh": "🔴 hh.ru",
+}
+
 TEMPLATES = {
     "hello": "Здравствуйте! Готов приступить к выполнению вашего заказа в кратчайшие сроки. Есть большой опыт в аналогичных задачах.",
     "stack": "Здравствуйте! Отлично знаком со стеком технологий для вашего проекта. Готов обсудить детали и приступить к работе.",
@@ -79,6 +85,8 @@ def _ai_block(ai: AIResult) -> str:
 
 def format_project_card(p: Project, ai: AIResult, priority: bool = False) -> str:
     header_parts = []
+    source = getattr(p, "source", "kwork") or "kwork"
+    header_parts.append(SOURCE_BADGES.get(source, f"📎 {html.escape(str(source))}"))
     if ai.ok:
         icon = FIT_ICONS.get(ai.fit, "🟡")
         label = FIT_LABELS.get(ai.fit, "MEDIUM")

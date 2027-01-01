@@ -76,6 +76,31 @@ _ai_key = (os.getenv("AI_API_KEY") or "").strip()
 _ds_key = (os.getenv("DEEPSEEK_API_KEY") or "").strip()
 AI_API_KEY: str = _ai_key or _ds_key
 
+# --- Пул ключей Gemini / LLM (с обратной совместимостью) ---
+_gemini_env_keys_raw = (os.getenv("GEMINI_API_KEYS") or "").strip()
+_gemini_single = (os.getenv("GEMINI_API_KEY") or "").strip()
+_ai_api_single = (os.getenv("AI_API_KEY") or "").strip()
+
+
+def _parse_comma_keys(raw: str) -> list[str]:
+    """Разбивает строку ключей через запятую, чистит пробелы, отбрасывает пустые и дубли."""
+    keys: list[str] = []
+    for k in raw.split(","):
+        k = k.strip()
+        if k and k not in keys:
+            keys.append(k)
+    return keys
+
+
+_gemini_keys = _parse_comma_keys(_gemini_env_keys_raw)
+if _gemini_single and _gemini_single not in _gemini_keys:
+    _gemini_keys.append(_gemini_single)
+if _ai_api_single and _ai_api_single not in _gemini_keys:
+    _gemini_keys.append(_ai_api_single)
+
+GEMINI_API_KEYS: list[str] = _gemini_keys
+GEMINI_API_KEY: str = _gemini_keys[0] if _gemini_keys else ""
+
 _ai_base = (os.getenv("AI_BASE_URL") or "").strip()
 _ai_model = (os.getenv("AI_MODEL") or "").strip()
 _ds_base = (os.getenv("DEEPSEEK_BASE_URL") or "").strip()
@@ -105,8 +130,10 @@ def validate() -> None:
         raise ConfigError("BOT_TOKEN не задан в .env")
     if not ADMIN_CHAT_ID_RAW:
         raise ConfigError("ADMIN_CHAT_ID не задан в .env")
-    if AI_ENABLED and not AI_API_KEY:
-        logging.warning("AI_ENABLED=1, но AI_API_KEY/DEEPSEEK_API_KEY пуст — ИИ-оценка недоступна, бот работает без неё.")
+    if AI_ENABLED and not AI_API_KEY and not GEMINI_API_KEYS:
+        logging.warning("AI_ENABLED=1, но нет AI_API_KEY/GEMINI_API_KEY/DEEPSEEK_API_KEY — ИИ-оценка недоступна, бот работает без неё.")
+    elif AI_ENABLED and not AI_API_KEY and GEMINI_API_KEYS:
+        logging.info("AI_ENABLED=1, используется пул ключей GEMINI_API_KEYS (%d шт.).", len(GEMINI_API_KEYS))
 
 
 def _normalize_filters(data: dict, default_filters: dict) -> dict:
@@ -157,6 +184,31 @@ def mask_proxy_url(url: str | None) -> str:
         return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
     except Exception:
         return re.sub(r"(://)[^/@]+@", r"\1***:***@", url)
+
+def mask_key(key: str | None) -> str:
+    """Маскирует API-ключ, показывая только последние 4 символа (например ***a1b2)."""
+    if not key:
+        return "***"
+    key = str(key).strip()
+    if len(key) <= 4:
+        return "***"
+    return "***" + key[-4:]
+
+
+# --- Источники: Хабр Карьера (RSS) ---
+HABR_RSS_URL_PYTHON: str = (os.getenv("HABR_RSS_URL_PYTHON") or "https://career.habr.com/vacancies/rss?remote=true&q=python").strip()
+HABR_RSS_URL_AI: str = (os.getenv("HABR_RSS_URL_AI") or "https://career.habr.com/vacancies/rss?remote=true&q=ai").strip()
+HABR_RSS_URLS: list[str] = [HABR_RSS_URL_PYTHON, HABR_RSS_URL_AI]
+
+# --- Источник: hh.ru (официальный REST API) ---
+HH_API_URL: str = (os.getenv("HH_API_URL") or "https://api.hh.ru/vacancies").strip()
+HH_SEARCH_TEXT: str = (os.getenv("HH_SEARCH_TEXT") or "Python OR aiogram OR LLM OR Playwright").strip()
+HH_PER_PAGE: int = _int_env("HH_PER_PAGE", 20)
+HH_ORDER_BY: str = (os.getenv("HH_ORDER_BY") or "publication_time").strip()
+HH_SCHEDULE: str = (os.getenv("HH_SCHEDULE") or "remote").strip()
+HH_AREA_KRASNOYARSK: str = (os.getenv("HH_AREA_KRASNOYARSK") or "54").strip()
+HH_USER_AGENT: str = (os.getenv("HH_USER_AGENT") or "KworkMonitor/1.0 (contact: admin@example.com)").strip()
+
 
 def load_filters() -> dict:
     """Перечитывает filters.json на каждой проверке без перезапуска бота."""
