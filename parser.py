@@ -563,12 +563,23 @@ async def fetch_hh_vacancy_details(vacancy_id: str, client: httpx.AsyncClient) -
             if text:
                 work_format = text
         else:
-            # 2b. JSON-стейт workFormats
-            m2 = re.search(r'workFormats["\']?\s*:\s*(\[[^\]]*\])', html_text)
+            # 2b. JSON-стейт workFormats (массив кодов: ON_SITE, REMOTE, HYBRID, FIELD_WORK)
+            m2 = re.search(r'"workFormats"\s*:\s*(\[[^\]]*\])', html_text)
             if m2:
                 try:
-                    wf_list = json.loads(m2.group(1))
-                    names = [w.get("name") for w in wf_list if isinstance(w, dict) and w.get("name")]
+                    wf_raw = json.loads(m2.group(1))
+                    _WF_MAP = {
+                        "ON_SITE": "на месте работодателя",
+                        "REMOTE": "удалённо",
+                        "HYBRID": "гибрид",
+                        "FIELD_WORK": "разъездной",
+                    }
+                    names: list[str] = []
+                    for item in wf_raw:
+                        if isinstance(item, dict) and item.get("name"):
+                            names.append(item["name"])
+                        elif isinstance(item, str) and item in _WF_MAP:
+                            names.append(_WF_MAP[item])
                     if names:
                         work_format = ", ".join(names)
                 except Exception:

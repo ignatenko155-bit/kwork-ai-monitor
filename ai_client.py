@@ -529,7 +529,7 @@ async def _try_key(api_key: str, client_kwargs: dict, url: str, model: str, payl
     return None, last_err or "Unknown AI error", False
 
 
-async def evaluate_project(title: str, description: str, budget: str = "", project_id: str = "", user_stack: str = "", source: str = "kwork") -> AIResult:
+async def evaluate_project(title: str, description: str, budget: str = "", project_id: str = "", user_stack: str = "", source: str = "kwork", term: str = "") -> AIResult:
     if not config.AI_ENABLED:
         return AIResult(ok=False, error="ИИ отключен в конфигурации")
 
@@ -549,7 +549,7 @@ async def evaluate_project(title: str, description: str, budget: str = "", proje
                 limit_reached=True,
             )
 
-    user_content = f"Заголовок: {title}\nБюджет: {budget}\nОписание:\n{description}"
+    user_content = f"Заголовок: {title}\nБюджет: {budget}\nСрок/формат: {term}\nОписание:\n{description}"
     system_prompt = build_system_prompt(user_stack, source=source)
     content_hash = hashlib.sha256((f"{PROMPT_VERSION}\n{user_content}\n---\n{system_prompt}").encode("utf-8")).hexdigest()
 
