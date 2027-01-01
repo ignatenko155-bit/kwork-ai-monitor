@@ -92,6 +92,7 @@ async def run_monitor(bot: Bot) -> None:
                         project_id=str(p.id),
                         user_stack=s["user_stack"],
                         source=getattr(p, "source", "kwork"),
+                        term=getattr(p, "deadline", ""),
                     )
 
                     if not ai_res.ok and ai_res.limit_reached:
@@ -207,6 +208,8 @@ async def main() -> None:
     storage.init_db()
     removed = storage.run_one_time_jobs_reset(marker_key="reset_jobs_v6")
     logger.info("One-time jobs reset: removed %d records", removed)
+    removed_hh = storage.run_one_time_hh_reset(marker_key="reset_jobs_v7")
+    logger.info("One-time hh.ru reset: removed %d records", removed_hh)
     config.load_filters()
     user_settings.ensure_user_settings(config.ADMIN_CHAT_ID)
 

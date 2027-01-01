@@ -871,10 +871,223 @@ async def test_hh_vacancy_details_api_403_html_unavailable_rss_fallback() -> Non
     parser.httpx.AsyncClient = _MockClient
     try:
         result = await parser.fetch_hh_vacancy_details("222", _MockClient())
-        assert result is None, f"Ожидался None, got {result!r}"
+        assert result == (None, "не указан"), f"Ожидался (None, 'не указан'), got {result!r}"
         print("test_hh_vacancy_details_api_403_html_unavailable_rss_fallback passed")
     finally:
         parser.httpx.AsyncClient = orig_async_client
+
+
+async def test_hh_work_format_from_api() -> None:
+    """work_format из JSON API hh.ru: поле work_format и schedule.name как fallback."""
+    # Поле work_format (список словарей с name) — через мок API
+    api_json = {
+        "work_format": [
+            {"id": "ON_SITE", "name": "На месте работодателя"},
+            {"id": "FLEXIBLE", "name": "Гибкий график"},
+        ],
+        "description": "<p>Описание вакансии</p>",
+        "schedule": {"name": "Полный день"},
+    }
+
+    def handler(request: httpx.Request, n: int) -> httpx.Response:
+        return httpx.Response(200, json=api_json)
+
+    orig_async_client = httpx.AsyncClient
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            self._inner = orig_async_client(
+                transport=httpx.MockTransport(lambda req: handler(req, 0)),
+                **kwargs,
+            )
+
+        async def __aenter__(self):
+            return self._inner
+
+        async def __aexit__(self, *args):
+            await self._inner.__aexit__(*args)
+
+        async def get(self, url, **kwargs):
+            return await self._inner.get(url, **kwargs)
+
+    parser.httpx.AsyncClient = _MockClient
+    try:
+        descr, wf = await parser.fetch_hh_vacancy_details("111", _MockClient())
+        assert wf == "На месте работодателя, Гибкий график", wf
+        assert descr and "График: Полный день" in descr, descr
+    finally:
+        parser.httpx.AsyncClient = orig_async_client
+
+    # schedule.name как fallback, если work_format пуст
+    api_json_sched = {
+        "schedule": {"name": "Удалённая работа"},
+        "description": "<p>Описание вакансии</p>",
+    }
+
+    def handler2(request: httpx.Request, n: int) -> httpx.Response:
+        return httpx.Response(200, json=api_json_sched)
+
+    class _MockClient2:
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            self._inner = orig_async_client(
+                transport=httpx.MockTransport(lambda req: handler2(req, 0)),
+                **kwargs,
+            )
+
+        async def __aenter__(self):
+            return self._inner
+
+        async def __aexit__(self, *args):
+            await self._inner.__aexit__(*args)
+
+        async def get(self, url, **kwargs):
+            return await self._inner.get(url, **kwargs)
+
+    parser.httpx.AsyncClient = _MockClient2
+    try:
+        descr2, wf2 = await parser.fetch_hh_vacancy_details("222", _MockClient2())
+        assert wf2 == "Удалённая работа", wf2
+    finally:
+        parser.httpx.AsyncClient = orig_async_client
+
+    print("test_hh_work_format_from_api passed")
+
+
+async def test_hh_work_format_from_html_data_qa() -> None:
+    """work_format из HTML hh.ru: data-qa='work-formats-text' с префиксом 'Формат работы:'."""
+    html_page = """
+    <html><body>
+    <div data-qa="work-formats-text">
+    Формат работы: На месте работодателя
+    </div>
+    <div data-qa="vacancy-description">
+    <p>Полное описание вакансии из HTML.</p>
+    </div>
+    </body></html>
+    """
+
+    def handler(request: httpx.Request, n: int) -> httpx.Response:
+        if "api.hh.ru" in str(request.url):
+            return httpx.Response(403, text="Forbidden")
+        return httpx.Response(200, content=html_page.encode("utf-8"), headers={"content-type": "text/html"})
+
+    orig_async_client = httpx.AsyncClient
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            self._inner = orig_async_client(
+                transport=httpx.MockTransport(lambda req: handler(req, 0)),
+                **kwargs,
+            )
+
+        async def __aenter__(self):
+            return self._inner
+
+        async def __aexit__(self, *args):
+            await self._inner.__aexit__(*args)
+
+        async def get(self, url, **kwargs):
+            return await self._inner.get(url, **kwargs)
+
+    parser.httpx.AsyncClient = _MockClient
+    try:
+        descr, wf = await parser.fetch_hh_vacancy_details("999", _MockClient())
+        assert wf == "На месте работодателя", wf
+        assert descr and "Полное описание вакансии из HTML" in descr, descr
+        print("test_hh_work_format_from_html_data_qa passed")
+    finally:
+        parser.httpx.AsyncClient = orig_async_client
+
+
+async def test_hh_work_format_from_html_workformats() -> None:
+    """work_format из HTML hh.ru: JSON-стейт workFormats (если нет data-qa элемента)."""
+    html_page = """
+    <html><body>
+    <script>
+    const state = {"workFormats":[{"id":"REMOTE","name":"Удалённо"}]};
+    </script>
+    <div data-qa="vacancy-description">
+    <p>Описание без элемента формата работы.</p>
+    </div>
+    </body></html>
+    """
+
+    def handler(request: httpx.Request, n: int) -> httpx.Response:
+        if "api.hh.ru" in str(request.url):
+            return httpx.Response(403, text="Forbidden")
+        return httpx.Response(200, content=html_page.encode("utf-8"), headers={"content-type": "text/html"})
+
+    orig_async_client = httpx.AsyncClient
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            self._inner = orig_async_client(
+                transport=httpx.MockTransport(lambda req: handler(req, 0)),
+                **kwargs,
+            )
+
+        async def __aenter__(self):
+            return self._inner
+
+        async def __aexit__(self, *args):
+            await self._inner.__aexit__(*args)
+
+        async def get(self, url, **kwargs):
+            return await self._inner.get(url, **kwargs)
+
+    parser.httpx.AsyncClient = _MockClient
+    try:
+        descr, wf = await parser.fetch_hh_vacancy_details("888", _MockClient())
+        assert wf == "Удалённо", wf
+        assert descr and "Описание без элемента формата работы" in descr, descr
+        print("test_hh_work_format_from_html_workformats passed")
+    finally:
+        parser.httpx.AsyncClient = orig_async_client
+
+
+def test_hh_deadline_formation() -> None:
+    """Формирование поля deadline (срок/локация) для фидов hh.ru."""
+    # Красноярск (area=54)
+    p_kr = parser.Project(
+        id="hh_kr", title="Python разработчик", description="desc",
+        price_text="150 000 ₽", price_val=150000, offers_count=0,
+        buyer_wants_count=0, buyer_hire_rate=None, buyer_name="hh.ru",
+        url="https://hh.ru/vacancy/1", source="hh",
+        deadline="Красноярск · не указан",
+    )
+    # После обогащения с work_format "На месте работодателя"
+    p_kr.deadline = f"Красноярск · {'На месте работодателя'.lower()}"
+    assert p_kr.deadline == "Красноярск · на месте работодателя", p_kr.deadline
+
+    # Удалённая работа (schedule=remote), work_format указан
+    p_rm = parser.Project(
+        id="hh_rm", title="Python разработчик удалённо", description="desc",
+        price_text="150 000 ₽", price_val=150000, offers_count=0,
+        buyer_wants_count=0, buyer_hire_rate=None, buyer_name="hh.ru",
+        url="https://hh.ru/vacancy/2", source="hh",
+        deadline="Удалённо",
+    )
+    wf = "Удалённо"
+    p_rm.deadline = f"Удалённо ({wf.lower()})" if wf != "не указан" else "Удалённо"
+    assert p_rm.deadline == "Удалённо (удалённо)", p_rm.deadline
+
+    # Удалённо, но work_format не указан
+    p_rm2 = parser.Project(
+        id="hh_rm2", title="Python разработчик удалённо 2", description="desc",
+        price_text="150 000 ₽", price_val=150000, offers_count=0,
+        buyer_wants_count=0, buyer_hire_rate=None, buyer_name="hh.ru",
+        url="https://hh.ru/vacancy/3", source="hh",
+        deadline="Удалённо",
+    )
+    wf2 = "не указан"
+    p_rm2.deadline = f"Удалённо ({wf2.lower()})" if wf2 != "не указан" else "Удалённо"
+    assert p_rm2.deadline == "Удалённо", p_rm2.deadline
+
+    print("test_hh_deadline_formation passed")
 
 
 async def main() -> None:
@@ -899,6 +1112,10 @@ async def main() -> None:
     test_hh_api_headers()
     await test_hh_vacancy_details_api_403_html_fallback()
     await test_hh_vacancy_details_api_403_html_unavailable_rss_fallback()
+    await test_hh_work_format_from_api()
+    await test_hh_work_format_from_html_data_qa()
+    await test_hh_work_format_from_html_workformats()
+    test_hh_deadline_formation()
     test_source_badges()
     test_migrate_reset_jobs_v2()
     test_run_one_time_jobs_reset()

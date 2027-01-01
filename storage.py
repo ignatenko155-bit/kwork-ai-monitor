@@ -134,6 +134,45 @@ def run_one_time_jobs_reset(marker_key: str = "reset_jobs_v4", db_path=None) -> 
     finally:
         conn.close()
 
+
+def run_one_time_hh_reset(marker_key: str = "reset_jobs_v7", db_path=None) -> int:
+    """Одноразовая автоочистка старых записей hh.ru при старте бота.
+
+    При отсутствии маркера marker_key в таблице meta удаляет из seen все записи
+    с url LIKE '%hh.ru%', очищает ai_cache для hh.ru (project_id LIKE 'hh_%'),
+    записывает маркер в meta, чтобы очистка сработала ровно один раз.
+    Не затрагивает user_settings, user_stats и прочие ключи meta.
+    Возвращает количество удалённых строк из seen.
+    """
+    conn = get_db(db_path)
+    try:
+        already = conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (marker_key,)
+        ).fetchone()
+        if already:
+            return 0
+
+        cur = conn.execute(
+            "DELETE FROM seen WHERE url LIKE '%hh.ru%'"
+        )
+        removed = cur.rowcount
+
+        # Очищаем кэш ИИ для вакансий hh.ru (project_id начинается с hh_)
+        conn.execute("DELETE FROM ai_cache WHERE project_id LIKE 'hh_%'")
+
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+            (marker_key, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+        logger.info("One-time hh.ru reset: removed %d records from seen, cleared hh.ai_cache (marker=%s)", removed, marker_key)
+        return removed
+    except Exception as e:
+        logger.error("One-time hh.ru reset failed: %s", e)
+        return 0
+    finally:
+        conn.close()
+
 def is_handled(pid, db_path=None):
     conn = get_db(db_path)
     try:

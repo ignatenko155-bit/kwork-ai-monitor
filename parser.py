@@ -32,6 +32,7 @@ class Project:
     buyer_name: str
     url: str
     source: str = "kwork"
+    deadline: str = ""
 
 class FetchResult(NamedTuple):
     projects: list[Project]
@@ -396,11 +397,17 @@ async def fetch_hh_vacancies() -> FetchResult:
                             continue
                         seen_ids.add(pid)
                         price_text, price_val = _hh_salary_from_text(f"{title} {descr}")
+                        # Базовый срок/локация фида (точка входа — обновится с реальным work_format при обогащении)
+                        if label == "krasnoyarsk":
+                            deadline = "Красноярск · не указан"
+                        else:
+                            deadline = "Удалённо"
                         all_projects.append(Project(
                             id=pid, title=title or "Вакансия hh.ru", description=descr or "",
                             price_text=price_text, price_val=price_val, offers_count=0,
                             buyer_wants_count=0, buyer_hire_rate=None, buyer_name="hh.ru",
                             url=link or f"https://hh.ru/vacancy/{vid}", source="hh",
+                            deadline=deadline,
                         ))
                         count += 1
                     last_detail = f"hh.ru RSS ({label}): вакансий {count}"
@@ -500,13 +507,16 @@ def _hh_extract_description_from_html(html_text: str) -> str | None:
     return None
 
 
-async def fetch_hh_vacancy_details(vacancy_id: str, client: httpx.AsyncClient) -> str | None:
-    """Догружает полное описание вакансии hh.ru через публичное API.
+async def fetch_hh_vacancy_details(vacancy_id: str, client: httpx.AsyncClient) -> tuple[str | None, str]:
+    """Догружает полное описание вакансии hh.ru и формат работы (work_format).
 
-    При 403 (или любой не-200 ошибке) от api.hh.ru пробует HTML-страницу
-    https://hh.ru/vacancy/{vacancy_id} с браузерным User-Agent и извлекает
-    текст описания. Если и HTML недоступен — возвращает None (fallback на RSS-описание).
+    Возвращает (описание_или_None, work_format). work_format берётся из поля JSON
+    work_format (список словарей с name) или schedule.name (fallback) при запросе к API.
+    В HTML-fallback ищется элемент data-qa="work-formats-text" (очищается от префикса
+    "Формат работы:") или JSON-стейт workFormats; если не найдено — "не указан".
     """
+    work_format = "не указан"
+
     # 1. Официальный REST API с требуемыми HH заголовками.
     try:
         headers = dict(HH_API_HEADERS)
@@ -514,28 +524,63 @@ async def fetch_hh_vacancy_details(vacancy_id: str, client: httpx.AsyncClient) -
         resp = await client.get(url, headers=headers, timeout=10.0)
         if resp.status_code == 200:
             data = resp.json()
-            return _hh_build_structured_description(data)
+            # work_format: список словарей [{id, name}, ...]
+            wf = data.get("work_format")
+            if isinstance(wf, list) and wf:
+                names = [w.get("name") for w in wf if isinstance(w, dict) and w.get("name")]
+                if names:
+                    work_format = ", ".join(names)
+            # Fallback: schedule.name
+            if work_format == "не указан":
+                schedule = data.get("schedule") or {}
+                if schedule.get("name"):
+                    work_format = schedule["name"]
+            descr = _hh_build_structured_description(data)
+            log.info("hh.ru API %s | work_format=%s", vacancy_id, work_format)
+            return descr, work_format
         log.info("hh.ru API %s | HTTP %s | пробую HTML fallback", vacancy_id, resp.status_code)
     except Exception as e:
         log.warning("hh.ru API %s | ошибка %s | пробую HTML fallback", vacancy_id, e)
 
-    # 2. HTML fallback: страница вакансии на hh.ru с браузерным UA.
+    # 2. HTML fallback: страница вакансии на hh.ru с браузерным User-Agent.
     try:
         headers = dict(_HH_HTML_HEADERS)
         url = _HH_HTML_URL.format(vacancy_id)
         resp = await client.get(url, headers=headers, timeout=10.0)
         if resp.status_code != 200:
             log.info("hh.ru HTML %s | HTTP %s | fallback на RSS", vacancy_id, resp.status_code)
-            return None
-        descr = _hh_extract_description_from_html(resp.text)
-        if descr:
-            log.info("hh.ru HTML %s | описание извлечено (%d симв.)", vacancy_id, len(descr))
-            return descr
-        log.info("hh.ru HTML %s | описание не найдено | fallback на RSS", vacancy_id)
-        return None
+            return None, work_format
+        html_text = resp.text
+
+        # 2a. Элемент data-qa="work-formats-text"
+        m = re.search(
+            r'<[^>]+data-qa=["\']work-formats-text["\'][^>]*>(.*?)</[^>]+>',
+            html_text, flags=re.DOTALL | re.IGNORECASE,
+        )
+        if m:
+            text = clean_text(m.group(1))
+            text = re.sub(r"^Формат работы:\s*", "", text, flags=re.IGNORECASE).strip()
+            if text:
+                work_format = text
+        else:
+            # 2b. JSON-стейт workFormats
+            m2 = re.search(r'workFormats["\']?\s*:\s*(\[[^\]]*\])', html_text)
+            if m2:
+                try:
+                    wf_list = json.loads(m2.group(1))
+                    names = [w.get("name") for w in wf_list if isinstance(w, dict) and w.get("name")]
+                    if names:
+                        work_format = ", ".join(names)
+                except Exception:
+                    pass
+
+        descr = _hh_extract_description_from_html(html_text)
+        log.info("hh.ru HTML %s | work_format=%s | описание=%s", vacancy_id, work_format,
+                 "есть" if descr else "не найдено")
+        return descr, work_format
     except Exception as e:
         log.warning("hh.ru HTML %s | ошибка %s | fallback на RSS", vacancy_id, e)
-        return None
+        return None, work_format
 
 
 # =====================================================================
@@ -594,9 +639,17 @@ async def enrich_vacancies(projects: list[Project], client: httpx.AsyncClient) -
                 m = re.search(r"/vacancy/(\d+)", p.url)
                 vid = m.group(1) if m else ""
                 if vid:
-                    full = await fetch_hh_vacancy_details(vid, client)
+                    full, work_format = await fetch_hh_vacancy_details(vid, client)
                     if full:
                         p.description = full
+                    # Обновляем deadline (срок/локация) с реальным work_format
+                    if p.deadline.startswith("Красноярск ·"):
+                        p.deadline = f"Красноярск · {work_format.lower()}"
+                    elif p.deadline == "Удалённо" or p.deadline.startswith("Удалённо"):
+                        if work_format != "не указан":
+                            p.deadline = f"Удалённо ({work_format.lower()})"
+                        else:
+                            p.deadline = "Удалённо"
             elif p.source == "habr":
                 if p.url and "career.habr.com" in p.url:
                     full = await fetch_habr_vacancy_details(p.url, client)
