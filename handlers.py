@@ -12,7 +12,9 @@ import storage
 import ai_client
 import user_settings
 import keyboards
+import notifier
 from aiogram import F, Router
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, FSInputFile, InaccessibleMessage, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
@@ -610,6 +612,10 @@ async def fsm_stack(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("card:rewrite:"))
 async def cb_card_rewrite(callback: CallbackQuery) -> None:
+    try:
+        await callback.answer("Генерирую вариант...")
+    except TelegramBadRequest:
+        pass
     chat_id = _cb_chat_id(callback)
     if not is_admin(callback.from_user.id, chat_id):
         await callback.answer("Доступ запрещен", show_alert=True)
@@ -628,7 +634,10 @@ async def cb_card_rewrite(callback: CallbackQuery) -> None:
         user_stack=s["user_stack"],
     )
     if not res.ok:
-        await callback.answer(f"ИИ не ответил: {res.error or 'ошибка'}", show_alert=True)
+        if callback.message is not None:
+            await callback.message.answer(f"ИИ не ответил: {res.error or 'ошибка'}")
+        else:
+            await callback.answer(f"ИИ не ответил: {res.error or 'ошибка'}", show_alert=True)
         return
     storage.set_ai_fields(
         pid=str(pid), fit=res.fit, reason=res.reason, draft=res.draft,
