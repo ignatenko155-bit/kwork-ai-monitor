@@ -742,6 +742,141 @@ def test_hh_user_agent() -> None:
     print("test_hh_user_agent passed")
 
 
+def test_hh_api_headers() -> None:
+    """Официальные заголовки HH API: User-Agent, HH-User-Agent, Accept: application/json."""
+    assert parser.HH_API_HEADERS["User-Agent"] == "KworkAIMonitor/1.0 (ignatenko155@gmail.com)"
+    assert parser.HH_API_HEADERS["HH-User-Agent"] == "KworkAIMonitor/1.0 (ignatenko155@gmail.com)"
+    assert parser.HH_API_HEADERS["Accept"] == "application/json"
+    print("test_hh_api_headers passed")
+
+
+async def test_hh_vacancy_details_api_403_html_fallback() -> None:
+    """fetch_hh_vacancy_details: при 403 от api.hh.ru пробует HTML fallback и извлекает описание."""
+    html_page = """
+    <html><body>
+    <div data-qa="vacancy-description">
+    <p>Полное описание вакансии из HTML-страницы hh.ru.</p>
+    <p>Требования: Python, aiogram, опыт работы с Telegram Bot API.</p>
+    </div>
+    </body></html>
+    """
+
+    calls: list = []
+
+    def handler(request: httpx.Request, n: int) -> httpx.Response:
+        calls.append(request)
+        if "api.hh.ru" in str(request.url):
+            # API возвращает 403 Forbidden
+            return httpx.Response(403, text="Forbidden")
+        # HTML-страница hh.ru — успех
+        return httpx.Response(200, content=html_page.encode("utf-8"), headers={"content-type": "text/html"})
+
+    orig_async_client = httpx.AsyncClient
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            self._inner = orig_async_client(
+                transport=httpx.MockTransport(lambda req: handler(req, len(calls))),
+                **kwargs,
+            )
+
+        async def __aenter__(self):
+            return self._inner
+
+        async def __aexit__(self, *args):
+            await self._inner.__aexit__(*args)
+
+        async def get(self, url, **kwargs):
+            return await self._inner.get(url, **kwargs)
+
+    # Проверяем, что API-запрос использует официальные заголовки
+    api_headers_seen: dict = {}
+
+    def header_handler(request: httpx.Request, n: int) -> httpx.Response:
+        calls.append(request)
+        if "api.hh.ru" in str(request.url):
+            api_headers_seen.update(dict(request.headers))
+            return httpx.Response(403, text="Forbidden")
+        return httpx.Response(200, content=html_page.encode("utf-8"), headers={"content-type": "text/html"})
+
+    class _MockClientHeaders:
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            self._inner = orig_async_client(
+                transport=httpx.MockTransport(lambda req: header_handler(req, len(calls))),
+                **kwargs,
+            )
+
+        async def __aenter__(self):
+            return self._inner
+
+        async def __aexit__(self, *args):
+            await self._inner.__aexit__(*args)
+
+        async def get(self, url, **kwargs):
+            return await self._inner.get(url, **kwargs)
+
+    parser.httpx.AsyncClient = _MockClientHeaders
+    try:
+        projects = [parser.Project(
+            id="hh_111", title="Python разработчик", description="Короткое описание из RSS",
+            price_text="150 000 ₽", price_val=150000, offers_count=0,
+            buyer_wants_count=0, buyer_hire_rate=None, buyer_name="hh.ru",
+            url="https://hh.ru/vacancy/111", source="hh",
+        )]
+        result = await parser.enrich_vacancies(projects, _MockClientHeaders())
+        hh = result[0]
+        assert "Полное описание вакансии из HTML-страницы hh.ru" in hh.description, hh.description
+        assert "Требования: Python, aiogram" in hh.description, hh.description
+        assert len(hh.description) <= 2500, len(hh.description)
+
+        # Проверяем официальные заголовки HH API (httpx нормализует имена в lower-case)
+        assert api_headers_seen.get("user-agent") == "KworkAIMonitor/1.0 (ignatenko155@gmail.com)", api_headers_seen
+        assert api_headers_seen.get("hh-user-agent") == "KworkAIMonitor/1.0 (ignatenko155@gmail.com)", api_headers_seen
+        assert api_headers_seen.get("accept") == "application/json", api_headers_seen
+        print("test_hh_vacancy_details_api_403_html_fallback passed")
+    finally:
+        parser.httpx.AsyncClient = orig_async_client
+
+
+async def test_hh_vacancy_details_api_403_html_unavailable_rss_fallback() -> None:
+    """fetch_hh_vacancy_details: при 403 от API и недоступной HTML странице — None (fallback на RSS)."""
+    calls: list = []
+
+    def handler(request: httpx.Request, n: int) -> httpx.Response:
+        calls.append(request)
+        # API 403, HTML тоже 403 — ничего не возвращаем
+        return httpx.Response(403, text="Forbidden")
+
+    orig_async_client = httpx.AsyncClient
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            self._inner = orig_async_client(
+                transport=httpx.MockTransport(lambda req: handler(req, len(calls))),
+                **kwargs,
+            )
+
+        async def __aenter__(self):
+            return self._inner
+
+        async def __aexit__(self, *args):
+            await self._inner.__aexit__(*args)
+
+        async def get(self, url, **kwargs):
+            return await self._inner.get(url, **kwargs)
+
+    parser.httpx.AsyncClient = _MockClient
+    try:
+        result = await parser.fetch_hh_vacancy_details("222", _MockClient())
+        assert result is None, f"Ожидался None, got {result!r}"
+        print("test_hh_vacancy_details_api_403_html_unavailable_rss_fallback passed")
+    finally:
+        parser.httpx.AsyncClient = orig_async_client
+
+
 async def main() -> None:
     print("Запуск smoke-тестов Kwork Monitor...")
     storage.init_db()
@@ -761,6 +896,9 @@ async def main() -> None:
     await test_ai_rpm_throttling()
     await test_filters_strict_senior()
     test_hh_user_agent()
+    test_hh_api_headers()
+    await test_hh_vacancy_details_api_403_html_fallback()
+    await test_hh_vacancy_details_api_403_html_unavailable_rss_fallback()
     test_source_badges()
     test_migrate_reset_jobs_v2()
     test_run_one_time_jobs_reset()

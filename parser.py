@@ -416,10 +416,25 @@ async def fetch_hh_vacancies() -> FetchResult:
 
 
 # =====================================================================
-# hh.ru vacancy details (полное описание через публичное API)
+# hh.ru vacancy details (полное описание через публичное API + HTML fallback)
 # =====================================================================
 
 _HH_API_URL = "https://api.hh.ru/vacancies/{}"
+_HH_HTML_URL = "https://hh.ru/vacancy/{}"
+
+# Официальный формат заголовков, требуемый документацией HH API.
+HH_API_HEADERS: dict[str, str] = {
+    "User-Agent": "KworkAIMonitor/1.0 (ignatenko155@gmail.com)",
+    "HH-User-Agent": "KworkAIMonitor/1.0 (ignatenko155@gmail.com)",
+    "Accept": "application/json",
+}
+
+# Обычный браузерный User-Agent для HTML-страницы hh.ru (fallback при 403 от API).
+_HH_HTML_HEADERS: dict[str, str] = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept-Language": "ru-RU,ru;q=0.9",
+}
 
 
 def _hh_build_structured_description(vacancy: dict) -> str:
@@ -445,22 +460,81 @@ def _hh_build_structured_description(vacancy: dict) -> str:
     return "\n".join(parts)
 
 
+def _hh_extract_description_from_html(html_text: str) -> str | None:
+    """Извлекает текст описания вакансии из HTML-страницы hh.ru.
+
+    Ищет блок data-qa="vacancy-description" (или основной текстовый блок),
+    очищает от HTML-тегов и обрезает до 2500 символов.
+    """
+    if not html_text:
+        return None
+    # Удаляем скрипты и стили
+    clean = re.sub(r"<script[^>]*>.*?</script>", " ", html_text, flags=re.DOTALL | re.IGNORECASE)
+    clean = re.sub(r"<style[^>]*>.*?</style>", " ", clean, flags=re.DOTALL | re.IGNORECASE)
+
+    # 1. Пробуем найти блок по data-qa="vacancy-description" и его закрывающий </div>
+    descr = ""
+    m = re.search(
+        r'<div[^>]*data-qa=["\']vacancy-description["\'][^>]*>(.*?)</div>',
+        clean, flags=re.DOTALL | re.IGNORECASE,
+    )
+    if m:
+        descr = clean_text(m.group(1))
+
+    # 2. Fallback: основной текстовый блок вакансии (по классу описания)
+    if not descr:
+        m = re.search(
+            r'<div[^>]*class="[^"]*(?:vacancy-description|g-user-content)[^"]*"[^>]*>(.*?)</div>',
+            clean, flags=re.DOTALL | re.IGNORECASE,
+        )
+        if m:
+            descr = clean_text(m.group(1))
+
+    # 3. Последний вариант: убираем все теги и берём очищенный текст тела
+    if not descr:
+        clean = re.sub(r"<[^>]+>", " ", clean)
+        descr = clean_text(clean)
+
+    if descr:
+        return descr[:2500]
+    return None
+
+
 async def fetch_hh_vacancy_details(vacancy_id: str, client: httpx.AsyncClient) -> str | None:
     """Догружает полное описание вакансии hh.ru через публичное API.
-    Возвращает структурированный текст или None при любой ошибке (fallback на RSS-описание).
+
+    При 403 (или любой не-200 ошибке) от api.hh.ru пробует HTML-страницу
+    https://hh.ru/vacancy/{vacancy_id} с браузерным User-Agent и извлекает
+    текст описания. Если и HTML недоступен — возвращает None (fallback на RSS-описание).
     """
+    # 1. Официальный REST API с требуемыми HH заголовками.
     try:
-        headers = dict(HEADERS)
-        headers.update(config.HH_RSS_HEADERS)
+        headers = dict(HH_API_HEADERS)
         url = _HH_API_URL.format(vacancy_id)
         resp = await client.get(url, headers=headers, timeout=10.0)
-        if resp.status_code != 200:
-            log.info("hh.ru API %s | HTTP %s | fallback на RSS", vacancy_id, resp.status_code)
-            return None
-        data = resp.json()
-        return _hh_build_structured_description(data)
+        if resp.status_code == 200:
+            data = resp.json()
+            return _hh_build_structured_description(data)
+        log.info("hh.ru API %s | HTTP %s | пробую HTML fallback", vacancy_id, resp.status_code)
     except Exception as e:
-        log.warning("hh.ru API %s | ошибка %s | fallback на RSS", vacancy_id, e)
+        log.warning("hh.ru API %s | ошибка %s | пробую HTML fallback", vacancy_id, e)
+
+    # 2. HTML fallback: страница вакансии на hh.ru с браузерным UA.
+    try:
+        headers = dict(_HH_HTML_HEADERS)
+        url = _HH_HTML_URL.format(vacancy_id)
+        resp = await client.get(url, headers=headers, timeout=10.0)
+        if resp.status_code != 200:
+            log.info("hh.ru HTML %s | HTTP %s | fallback на RSS", vacancy_id, resp.status_code)
+            return None
+        descr = _hh_extract_description_from_html(resp.text)
+        if descr:
+            log.info("hh.ru HTML %s | описание извлечено (%d симв.)", vacancy_id, len(descr))
+            return descr
+        log.info("hh.ru HTML %s | описание не найдено | fallback на RSS", vacancy_id)
+        return None
+    except Exception as e:
+        log.warning("hh.ru HTML %s | ошибка %s | fallback на RSS", vacancy_id, e)
         return None
 
 
