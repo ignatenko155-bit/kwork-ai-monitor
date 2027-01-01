@@ -1,12 +1,23 @@
 """Префильтр заказов Kwork: отсев только явного мусора."""
 from __future__ import annotations
+import logging
 import re
 from parser import Project
+
+logger = logging.getLogger(__name__)
 
 PRIORITY = "приоритет"
 PASSED = "прошёл"
 GARBAGE = "мусор"
 CHEAP_TAG = "Быстрый старт / Низкий бюджет"
+LOW_INTERNSHIP_PAY_TAG = "low_internship_pay"
+
+# Число от 1 000 до 24 999 (тысячи + три цифры, опциональный пробел между разрядами).
+_LOW_PAY_NUM_RE = re.compile(r"(?ix)\b(\d{1,2}(?:\s?\d{3}))\b")
+# Контекст месячной/стажировочной оплаты: валюта, «в месяц», «/мес», стипендия, вознаграждение.
+_MONTHLY_CTX_RE = re.compile(r"(?ix)(₽|руб(?:лей|а|ая)?|р\.|в\s+месяц|/мес|за\s+месяц|стипенд|вознагражден)")
+# Часовая/дневная ставка — такие упоминания месячной оплатой не считаем и не режем.
+_HOURLY_CTX_RE = re.compile(r"(?ix)(в\s+час|/час|за\s+смену|в\s+день|за\s+день)")
 
 def _kw_found(keyword: str, text: str) -> bool:
     if len(keyword) <= 3:
@@ -69,6 +80,32 @@ def _cheap_big_order(p: Project, flt: dict, descr: str) -> str:
     return f"копеечный бюджет ({price} ₽) за большой объём ({len(descr)} симв.)"
 
 
+def _low_internship_pay(text: str) -> str | None:
+    """Возвращает причину отсева, если в описании есть месячная оплата/стипендия < 25 000 ₽.
+
+    Ищет число от 1 000 до 24 999 рядом с валютой/контекстом месячной оплаты
+    (₽, руб, р., в месяц, /мес, стипенд, вознагражден). Не режет, если рядом
+    есть часовая/дневная ставка (в час, /час, за смену, в день).
+    """
+    low = text.lower()
+    for m in _LOW_PAY_NUM_RE.finditer(low):
+        try:
+            val = int(m.group(1).replace(" ", ""))
+        except ValueError:
+            continue
+        if not (1000 <= val <= 24999):
+            continue
+        start = max(0, m.start() - 80)
+        end = min(len(low), m.end() + 80)
+        window = low[start:end]
+        if not _MONTHLY_CTX_RE.search(window):
+            continue
+        if _HOURLY_CTX_RE.search(window):
+            continue
+        return f"{LOW_INTERNSHIP_PAY_TAG}: месячная оплата/стипендия ниже 25 000 ₽ ({val} ₽)"
+    return None
+
+
 def check_filters(p: Project, flt: dict, min_budget: int | None = None) -> tuple[bool, str]:
     if not isinstance(flt, dict):
         flt = {}
@@ -106,6 +143,11 @@ def check_filters(p: Project, flt: dict, min_budget: int | None = None) -> tuple
             profile_stack = ("python", "питон", "ai", "ии", "qa", "тестир", "фронтенд", "frontend", "бот", "телеграм", "скрипт", "автоматиз")
             if not any(ps in text for ps in profile_stack):
                 return False, f"{GARBAGE}: непрофильный стек ({', '.join(found_offstack)})"
+        # Отсев копеечной стажировки / низкой месячной оплаты до вызова ИИ.
+        low_pay = _low_internship_pay(descr)
+        if low_pay:
+            logger.info("Отсев вакансии %s: %s", getattr(p, "id", ""), low_pay)
+            return False, f"{GARBAGE}: {low_pay}"
 
     for ex in _keyword_list(flt.get("exclude_keywords")):
         ex_clean = ex.lower()

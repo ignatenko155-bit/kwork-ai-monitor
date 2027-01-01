@@ -782,6 +782,64 @@ async def test_filters_strict_senior() -> None:
     print("test_filters_strict_senior passed")
 
 
+async def test_filters_low_internship_pay() -> None:
+    """Отсев копеечной стажировки по месячной оплате в описании вакансии (hh/habr)."""
+    flt = {"include_keywords": ["python"], "exclude_keywords": []}
+
+    # 月4 000 ₽ в месяц — отсекаем
+    p = parser.Project(
+        id="ip1", title="Стажировка Python", description="вознаграждение на время стажировки — 4 000 ₽ в месяц",
+        price_text="Не указана", price_val=None, offers_count=0,
+        buyer_wants_count=0, buyer_hire_rate=None, buyer_name="Test",
+        url="https://hh.ru/vacancy/1", source="hh",
+    )
+    ok, r = filters_mod.check_filters(p, flt)
+    assert not ok, f"должен отсеиваться: {r}"
+    assert "low_internship_pay" in r, r
+    assert "4000" in r, r
+
+    # стипендия 10 000 — тоже отсекаем
+    p2 = parser.Project(
+        id="ip2", title="Стажировка Python 2", description="стипендия 10 000 руб в месяц",
+        price_text="Не указана", price_val=None, offers_count=0,
+        buyer_wants_count=0, buyer_hire_rate=None, buyer_name="Test",
+        url="https://career.habr.com/vacancy/2", source="habr",
+    )
+    ok2, r2 = filters_mod.check_filters(p2, flt)
+    assert not ok2 and "low_internship_pay" in r2, r2
+
+    # 4 000 руб в час — НЕ отсекаем (часовая ставка, не месячная)
+    p3 = parser.Project(
+        id="ip3", title="Python разработчик", description="оплата 4 000 руб в час",
+        price_text="Не указана", price_val=None, offers_count=0,
+        buyer_wants_count=0, buyer_hire_rate=None, buyer_name="Test",
+        url="https://hh.ru/vacancy/3", source="hh",
+    )
+    ok3, r3 = filters_mod.check_filters(p3, flt)
+    assert ok3, f"часовая ставка не должна отсекаться: {r3}"
+
+    # кворк — правило стажировки не適用 (только hh/habr)
+    p4 = parser.Project(
+        id="ip4", title="Кворк стажировка", description="вознаграждение на время стажировки — 4 000 ₽ в месяц",
+        price_text="Не указана", price_val=None, offers_count=0,
+        buyer_wants_count=0, buyer_hire_rate=None, buyer_name="Test",
+        url="https://kwork.ru/projects/1", source="kwork",
+    )
+    ok4, r4 = filters_mod.check_filters(p4, flt)
+    assert ok4, f"кворк не должен отсекаться правилом стажировки: {r4}"
+    print("test_filters_low_internship_pay passed")
+
+
+def test_sanitize_draft_github_link() -> None:
+    """Автопочинка битой ссылки на GitHub в сантизе черновика."""
+    draft = ("Смотрите мой репозиторий: https://github.1com/ignatenko155-bit/kwork-ai-monitor "
+             "и также github.com/ignatenko155-bit/неизвестный-репо.")
+    cleaned = ai_client.sanitize_draft(draft)
+    assert "https://github.com/ignatenko155-bit/kwork-ai-monitor" in cleaned, cleaned
+    assert "github.1com" not in cleaned, cleaned
+    print("test_sanitize_draft_github_link passed")
+
+
 def test_hh_user_agent() -> None:
     """User-Agent для hh.ru RSS — браузерный, не стандартный httpx."""
     assert "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" in config.HH_RSS_HEADERS["User-Agent"], "User-Agent hh.ru должен быть браузерным"
@@ -1205,6 +1263,87 @@ async def test_evaluate_project_with_term() -> None:
     print("test_evaluate_project_with_term passed")
 
 
+async def test_ai_rewrite_model() -> None:
+    """Перегенерация отклика использует AI_REWRITE_MODEL (или gemini-3.8-flash для Gemini по умолчанию)."""
+    saved_model = config.AI_REWRITE_MODEL
+    saved_base = config.AI_BASE_URL
+    saved_ai_model = config.AI_MODEL
+    try:
+        config.AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+        config.AI_MODEL = "gemini-3.5-flash-lite"
+        config.AI_REWRITE_MODEL = ""  # пусто — должен подставиться gemini-3.8-flash для Gemini
+        calls = set_transport(lambda req, n: httpx.Response(200, json=ai_response()))
+        p = make_project("t-rewrite")
+        res = await ai_client.evaluate_project(
+            p.title, p.description, p.price_text, project_id="t-rewrite",
+            model=ai_client.resolve_rewrite_model(),
+        )
+        assert res.ok and res.fit == "high", res
+        req_body = calls[0].content.decode("utf-8")
+        assert '"model":"gemini-3.8-flash"' in req_body, req_body
+        print("test_ai_rewrite_model passed")
+
+        # Явная AI_REWRITE_MODEL используется как есть
+        config.AI_REWRITE_MODEL = "gemini-3.8-flash"
+        calls2 = set_transport(lambda req, n: httpx.Response(200, json=ai_response()))
+        res2 = await ai_client.evaluate_project(
+            p.title, p.description, p.price_text, project_id="t-rewrite-2",
+            model=ai_client.resolve_rewrite_model(),
+        )
+        assert res2.ok, res2
+        req_body2 = calls2[0].content.decode("utf-8")
+        assert '"model":"gemini-3.8-flash"' in req_body2, req_body2
+        print("test_ai_rewrite_model_explicit passed")
+    finally:
+        config.AI_REWRITE_MODEL = saved_model
+        config.AI_BASE_URL = saved_base
+        config.AI_MODEL = saved_ai_model
+
+
+async def test_ai_rewrite_model_fallback_on_429() -> None:
+    """Fallback на основную AI_MODEL при 429 у модели перегенерации."""
+    saved_rewrite = config.AI_REWRITE_MODEL
+    saved_ai_model = config.AI_MODEL
+    saved_base = config.AI_BASE_URL
+    try:
+        config.AI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
+        config.AI_MODEL = "gemini-3.5-flash-lite"
+        config.AI_REWRITE_MODEL = "gemini-3.8-flash"
+        calls: list = []
+
+        def responder(req, n):
+            calls.append(req)
+            body = req.content.decode("utf-8")
+            if '"model":"gemini-3.8-flash"' in body:
+                return httpx.Response(429, text='{"error": {"message": "quota exceeded", "code": 429}}')
+            return httpx.Response(200, json=ai_response())
+
+        ai_client.reset_key_pool()
+        set_transport(responder)
+        p = make_project("t-fallback")
+        res = await ai_client.evaluate_project(
+            p.title, p.description, p.price_text, project_id="t-fallback",
+            model=ai_client.resolve_rewrite_model(),
+        )
+        assert res.ok and res.fit == "high", res
+        assert len(calls) >= 2, f"ожидалось минимум 2 вызова (429 + fallback), got {len(calls)}"
+        # Первый вызов — с моделью перегенерации, последний — с основной
+        first_body = calls[0].content.decode("utf-8")
+        last_body = calls[-1].content.decode("utf-8")
+        assert '"model":"gemini-3.8-flash"' in first_body, first_body
+        assert '"model":"gemini-3.5-flash-lite"' in last_body, last_body
+        # Ключ должен оставаться доступным для основной модели (кooldown только по модели перегенерации)
+        pool = ai_client.get_key_pool()
+        for k in pool._keys:
+            assert not k.on_cooldown_for(config.AI_MODEL), f"ключ {k.masked} не должен быть в кooldown для основной модели {config.AI_MODEL}"
+        print("test_ai_rewrite_model_fallback_on_429 passed")
+    finally:
+        config.AI_REWRITE_MODEL = saved_rewrite
+        config.AI_MODEL = saved_ai_model
+        config.AI_BASE_URL = saved_base
+        ai_client.reset_client()
+
+
 def test_hh_deadline_formation() -> None:
     """Формирование поля deadline (срок/локация) для фидов hh.ru."""
     # Красноярск (area=54)
@@ -1264,6 +1403,8 @@ async def main() -> None:
     await test_source_toggle()
     await test_ai_rpm_throttling()
     await test_filters_strict_senior()
+    await test_filters_low_internship_pay()
+    test_sanitize_draft_github_link()
     test_hh_user_agent()
     test_hh_api_headers()
     await test_hh_vacancy_details_api_403_html_fallback()
@@ -1274,6 +1415,8 @@ async def main() -> None:
     await test_hh_work_format_from_html_codes()
     await test_hh_work_format_from_html_escaped()
     await test_evaluate_project_with_term()
+    await test_ai_rewrite_model()
+    await test_ai_rewrite_model_fallback_on_429()
     test_hh_deadline_formation()
     test_source_badges()
     test_migrate_reset_jobs_v2()

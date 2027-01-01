@@ -1,6 +1,6 @@
 """Клиент ИИ для оценки заказов с ретраями, кэшем, лимитами и пулом ключей с ротацией."""
 from __future__ import annotations
-import json, logging, asyncio, hashlib
+import json, logging, asyncio, hashlib, re
 from dataclasses import dataclass, field
 from typing import Optional, List
 from datetime import datetime, timezone, timedelta
@@ -66,6 +66,79 @@ SYSTEM_PROMPT_SUFFIX = """Требования к черновику откли�
 }
 """
 
+# Канонические ссылки на репозитории кандидата — единственные допустимые в отклике.
+_GITHUB_CANONICAL: dict[str, str] = {
+    "gigachat-openai-adapter": "https://github.com/ignatenko155-bit/gigachat-openai-adapter",
+    "kwork-ai-monitor": "https://github.com/ignatenko155-bit/kwork-ai-monitor",
+    "averdoc-buyer-portal": "https://github.com/ignatenko155-bit/averdoc-buyer-portal",
+}
+
+_GITHUB_RE = re.compile(
+    r"(?:https?://)?github[^\s/\n]*/ignatenko155-bit/([^\s)\],;>\"']+)",
+    re.I,
+)
+
+# Технологии, которых нет в стеке кандидата — не приписываем их кандидату.
+_FAKE_TECH_STACK = ("PostgreSQL", "Kubernetes", "Redis", "Django", "Go")
+
+
+def _fix_github_url(match: re.Match) -> str:
+    """Приводит искажённую ссылку на репозиторий к canonical белому списку."""
+    full = match.group(0)
+    slug = match.group(1).rstrip('.,;:!?)\"]>\\')
+    slug_low = slug.lower()
+    target = None
+    for name, url in _GITHUB_CANONICAL.items():
+        nl = name.lower()
+        if nl in slug_low or slug_low in nl:
+            target = url
+            break
+    # Чиним опечатку в домене github... -> github.com
+    fixed = re.sub(r"github[^\s/\n]*", "github.com", full, count=1, flags=re.I)
+    if not fixed.startswith("http"):
+        fixed = "https://" + fixed
+    if target:
+        return target
+    return fixed
+
+
+def sanitize_draft(draft: str) -> str:
+    """Постобработка черновика отклика после получения от ИИ.
+
+    a) Починка GitHub-ссылок к строгому белому списку из 3 репозиториев.
+    b) Защита от выдуманных технологий, которых нет в стеке кандидата
+       (PostgreSQL, Kubernetes, Redis, Django, Go) — убирает приписанный
+       кандидату выдуманный стек, заменяя «SQLite, PostgreSQL» на «SQLite».
+    """
+    if not draft:
+        return draft
+    text = draft
+
+    # a) Починка GitHub-ссылок
+    text = _GITHUB_RE.sub(_fix_github_url, text)
+
+    # b) Защита от выдуманных технологий
+    # «SQLite, PostgreSQL» / «PostgreSQL, SQLite» / «SQLite/PostgreSQL» -> «SQLite»
+    text = re.sub(r"SQLite\s*/\s*PostgreSQL", "SQLite", text, flags=re.I)
+    text = re.sub(r"PostgreSQL\s*/\s*SQLite", "SQLite", text, flags=re.I)
+    text = re.sub(r"SQLite\s*,\s*PostgreSQL", "SQLite", text, flags=re.I)
+    text = re.sub(r"PostgreSQL\s*,\s*SQLite", "SQLite", text, flags=re.I)
+    # Убираем atribуции выдуманного стека кандидату (PostgreSQL, Kubernetes, Redis, Django)
+    for tech in ("PostgreSQL", "Kubernetes", "Redis", "Django"):
+        text = re.sub(r",\s*" + re.escape(tech) + r"\b", "", text, flags=re.I)
+        text = re.sub(r"\b" + re.escape(tech) + r"\s*,", "", text, flags=re.I)
+        text = re.sub(r"\b" + re.escape(tech) + r"\b", "", text, flags=re.I)
+    # Go — только как отдельный элемент перечисления стека
+    text = re.sub(r"(?:^|[,;])\s*Go\b(?![a-z])", "", text, flags=re.I)
+    text = re.sub(r"\bGo\s*(?:[,;]|$)", "", text, flags=re.I)
+
+    # Чистим повторные запятые и лишние пробелы
+    text = re.sub(r",\s*,+", ",", text)
+    text = re.sub(r"^\s*,\s*", "", text)
+    text = re.sub(r",\s*$", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
 
 def build_system_prompt(user_stack: str, source: str = "kwork") -> str:
     """Собирает системный промпт: общие правила + стек пользователя + требования к ответу.
@@ -109,6 +182,11 @@ def build_system_prompt(user_stack: str, source: str = "kwork") -> str:
             '         "Никакого выдуманного коммерческого опыта — опирайся только на пет-проекты и реальные навыки. "\n'
             '         "Структура отклика: 1) короткое приветствие и суть пользы (1–2 предложения); 2) 2–3 релевантных проекта со ссылками на GitHub; 3) ответ на вопрос работодателя / идея под их бизнес; 4) стек (Python, FastAPI, asyncio, aiogram 3, REST API, SQLite/PostgreSQL, Linux, Docker), готовность к удалёнке (в т.ч. по МСК) / офису в Красноярске, оформлению по ТК или ГПХ/самозанятости и тестовому заданию. "\n'
             "}\n"
+            "КРИТИЧЕСКИЕ ПРАВИЛА (ПРОВЕРЬ ПЕРЕД ОТВЕТОМ):\n"
+            "1) Если в тексте вакансии есть вопросы к кандидату или инструкция «В сопроводительном письме укажите...» — обязательно ответь на каждый пункт явно по нумерации, используя реальный стек кандидата (в том числе OpenCode / Cline как AI-харнесы, если спрашивают про AI-инструменты).\n"
+            "2) Используй только точные ссылки на GitHub без единой изменённой буквы или цифры.\n"
+            "3) Не приписывай кандидату технологии, которых нет в его стеке (например, PostgreSQL, Django, Go, Kubernetes).\n"
+            '4) Если оплата/стипендия в описании меньше 25 000 ₽ в месяц — ставь fit: "low" и score <= 3.\n'
         )
     return SYSTEM_PROMPT_PREFIX + stack + "\n" + SYSTEM_PROMPT_SUFFIX
 
@@ -184,6 +262,7 @@ class AIKey:
         self.source = source
         self.cooldown_until: Optional[datetime] = None
         self.cooldown_reason: str = ""
+        self.cooldowns: dict[str, datetime] = {}  # модель -> время окончания кooldown
         self.daily_requests: int = 0
         self.last_used: Optional[datetime] = None
         self.is_active: bool = True
@@ -195,11 +274,23 @@ class AIKey:
 
     @property
     def on_cooldown(self) -> bool:
-        if not self.cooldown_until:
-            return False
-        return datetime.now(timezone.utc) < self.cooldown_until
+        """Обратная совместимость: кooldown ключа целиком (без привязки к модели)."""
+        if self.cooldown_until and datetime.now(timezone.utc) < self.cooldown_until:
+            return True
+        now = datetime.now(timezone.utc)
+        return any(now < until for until in self.cooldowns.values())
 
-    @property
+    def on_cooldown_for(self, model: str = "") -> bool:
+        """Кooldown ключа для конкретной модели. Пустая модель — общий кooldown."""
+        now = datetime.now(timezone.utc)
+        if self.cooldown_until and now < self.cooldown_until:
+            return True
+        if model:
+            until = self.cooldowns.get(model)
+            if until and now < until:
+                return True
+        return False
+
     def status_text(self) -> str:
         if not self.is_active:
             return "Выключен"
@@ -207,8 +298,12 @@ class AIKey:
             return f"Кулдаун до {self.cooldown_until.strftime('%H:%M')}"
         return "Активен"
 
-    def set_cooldown(self, seconds: int, reason: str) -> None:
-        self.cooldown_until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+    def set_cooldown(self, seconds: int, reason: str, model: str = "") -> None:
+        until = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        if model:
+            self.cooldowns[model] = until
+        else:
+            self.cooldown_until = until
         self.cooldown_reason = reason
 
     def _prune_timestamps(self, now: float, window_sec: int) -> None:
@@ -283,12 +378,12 @@ class KeyPool:
         if added:
             logger.info("Из БД подключено ключей: %d", added)
 
-    def _usable_keys(self) -> List[AIKey]:
-        """Ключи, которые можно использовать прямо сейчас (активны, не на кулдауне, не упёрлись в RPM)."""
+    def _usable_keys(self, model: str = "") -> List[AIKey]:
+        """Ключи, которые можно использовать прямо сейчас (активны, не на кулдауне для модели, не упёрлись в RPM)."""
         now = self._mono_now()
         result = []
         for k in self._keys:
-            if not k.is_active or k.on_cooldown:
+            if not k.is_active or k.on_cooldown_for(model):
                 continue
             k._prune_timestamps(now, config.AI_RPM_WINDOW_SEC)
             if len(k._request_timestamps) >= config.AI_RPM_LIMIT:
@@ -304,9 +399,9 @@ class KeyPool:
             import time as _time
             return _time.time()
 
-    def available_keys(self) -> List[AIKey]:
+    def available_keys(self, model: str = "") -> List[AIKey]:
         """Ключи, которые сейчас можно использовать (не на кулдауне и активные, без учёта RPM)."""
-        return [k for k in self._keys if k.is_active and not k.on_cooldown]
+        return [k for k in self._keys if k.is_active and not k.on_cooldown_for(model)]
 
     def next_key(self, wait_if_all_busy: bool = True) -> Optional[AIKey]:
         """Возвращает следующий доступный ключ по кругу с учётом RPM-троттлинга.
@@ -351,10 +446,10 @@ class KeyPool:
             # Для синхронного ожидания используем отдельный async-метод ниже
             return None
 
-    async def next_key_async(self) -> Optional[AIKey]:
+    async def next_key_async(self, model: str = "") -> Optional[AIKey]:
         """Асинхронная версия next_key с реальным ожиданием освобождения ключа по RPM."""
         while True:
-            usable = self._usable_keys()
+            usable = self._usable_keys(model)
             if usable:
                 key = usable[self._index % len(usable)]
                 self._index += 1
@@ -362,7 +457,7 @@ class KeyPool:
             earliest: Optional[float] = None
             now = self._mono_now()
             for k in self._keys:
-                if not k.is_active or k.on_cooldown:
+                if not k.is_active or k.on_cooldown_for(model):
                     continue
                 k._prune_timestamps(now, config.AI_RPM_WINDOW_SEC)
                 if k._request_timestamps:
@@ -375,12 +470,12 @@ class KeyPool:
             logger.info("Все ключи в лимите RPM, жду %.1f сек до освобождения", sleep_for)
             await asyncio.sleep(sleep_for)
 
-    def mark_cooldown(self, key: str, seconds: int, reason: str) -> None:
-        """Ставит ключ на кулдаун."""
+    def mark_cooldown(self, key: str, seconds: int, reason: str, model: str = "") -> None:
+        """Ставит ключ на кулдаун. При указании модели — кooldown привязан к паре (ключ, модель)."""
         for k in self._keys:
             if k.key == key:
-                k.set_cooldown(seconds, reason)
-                logger.warning("Ключ %s на кулдауне %s сек (%s)", k.masked, seconds, reason)
+                k.set_cooldown(seconds, reason, model)
+                logger.warning("Ключ %s на кулдаун %s сек (модель=%s): %s", k.masked, seconds, model or "общая", reason)
                 return
 
     def record_usage(self, key: str) -> None:
@@ -415,12 +510,21 @@ class KeyPool:
         ]
 
     def reset_cooldowns(self) -> int:
-        """Сбрасывает все кулдауны. Возвращает число сброшенных."""
+        """Сбрасывает все кулдауны (общие и по модели). Возвращает число ключей, у которых что-то очищено."""
         count = 0
+        now = datetime.now(timezone.utc)
         for k in self._keys:
+            cleared = False
             if k.cooldown_until is not None:
                 k.cooldown_until = None
                 k.cooldown_reason = ""
+                cleared = True
+            # Удаляем истекшие model-кулдауны
+            expired_models = [m for m, until in k.cooldowns.items() if now >= until]
+            for m in expired_models:
+                del k.cooldowns[m]
+                cleared = True
+            if cleared:
                 count += 1
         try:
             storage.reset_ai_cooldowns()
@@ -473,6 +577,26 @@ def reset_key_pool() -> None:
 def _is_quota_error(resp_status: int, resp_text: str, exc: Optional[Exception] = None) -> bool:
     text = f"{resp_status} {(resp_text or '')} {(str(exc) or '')}".lower()
     return any(marker.lower() in text for marker in QUOTA_ERROR_MARKERS)
+
+
+def _needs_model_fallback(error_text: str) -> bool:
+    """True, если ошибка требует автоматического fallback на основную модель."""
+    err = (error_text or "").lower()
+    return any(marker in err for marker in ("429", "404", "timeout", "requesterror", "connecterror", "readtimeout"))
+
+
+def resolve_rewrite_model() -> str:
+    """Определяет модель для перегенерации отклика («Переписать отклик»).
+
+    - Если AI_REWRITE_MODEL задан в конфиге — берём её.
+    - Иначе если AI_BASE_URL указывает на Google Gemini — gemini-3.8-flash по умолчанию.
+    - Иначе — основная AI_MODEL.
+    """
+    if config.AI_REWRITE_MODEL:
+        return config.AI_REWRITE_MODEL
+    if "generativelanguage.googleapis.com" in config.AI_BASE_URL:
+        return "gemini-3.8-flash"
+    return config.AI_MODEL
 
 def _parse_ai_content(content: str) -> dict | None:
     text = (content or "").strip()
@@ -532,12 +656,14 @@ async def _try_key(api_key: str, client_kwargs: dict, url: str, model: str, payl
             last_err = "Пустой или невалидный JSON от ИИ"
             continue
 
-        return result_from_json(parsed), None, False
+        res = result_from_json(parsed)
+        res.draft = sanitize_draft(res.draft)
+        return res, None, False
 
     return None, last_err or "Unknown AI error", False
 
 
-async def evaluate_project(title: str, description: str, budget: str = "", project_id: str = "", user_stack: str = "", source: str = "kwork", term: str = "") -> AIResult:
+async def evaluate_project(title: str, description: str, budget: str = "", project_id: str = "", user_stack: str = "", source: str = "kwork", term: str = "", model: str = "") -> AIResult:
     if not config.AI_ENABLED:
         return AIResult(ok=False, error="ИИ отключен в конфигурации")
 
@@ -565,23 +691,25 @@ async def evaluate_project(title: str, description: str, budget: str = "", proje
         cached = storage.cache_get(project_id, content_hash)
         if cached:
             res = result_from_json(cached)
+            res.draft = sanitize_draft(res.draft)
             res.cached = True
             return res
 
     base_url = config.AI_BASE_URL.rstrip("/")
     url = f"{base_url}/chat/completions"
-    model = config.AI_MODEL
+    effective_model = (model or "").strip() or config.AI_MODEL
 
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content}
-        ],
-        "response_format": {"type": "json_object"},
-        "temperature": 0.3,
-        "max_tokens": 1500
-    }
+    def _build_payload(model_name: str) -> dict:
+        return {
+            "model": model_name,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content}
+            ],
+            "response_format": {"type": "json_object"},
+            "temperature": 0.3,
+            "max_tokens": 1500
+        }
 
     client_kwargs: dict = {
         "timeout": 30.0,
@@ -593,33 +721,48 @@ async def evaluate_project(title: str, description: str, budget: str = "", proje
     elif config.AI_USE_PROXY and config.PROXY_URL:
         client_kwargs["proxy"] = config.PROXY_URL
 
-    # Ротация по ключам с фоллбэком при 429/квоте и RPM-троттлингом
-    tried_keys: set[str] = set()
-    last_err = ""
-    while True:
-        key_obj = await pool.next_key_async()
-        if key_obj is None or key_obj.key in tried_keys:
-            break
-        tried_keys.add(key_obj.key)
+    async def _attempt(model_name: str) -> tuple[AIResult, bool]:
+        """Один полный проход ротации ключей для данной модели.
 
-        res, err, is_quota = await _try_key(key_obj.key, client_kwargs, url, model, payload)
-        if res is not None and res.ok:
-            pool.record_usage(key_obj.key)
-            if project_id:
-                storage.cache_set(project_id, content_hash, {
-                    "fit": res.fit, "reason": res.reason, "draft": res.draft,
-                    "price": res.price, "term": res.term, "verdict": res.verdict,
-                })
-            return res
-        if is_quota:
-            # Ключ на кулдаун: 60 сек при минутной, 1 час при суточной
-            seconds = COOLDOWN_LONG_SEC if ("суточ" in (err or "").lower() or "daily" in (err or "").lower()) else COOLDOWN_SHORT_SEC
-            pool.mark_cooldown(key_obj.key, seconds, err or "quota/rate limit")
-            last_err = err or f"ключ {key_obj.masked} исчерпан квоту"
-            logger.warning("Ключ %s на кулдаун %s сек: %s", key_obj.masked, seconds, last_err)
+        Возвращает (result, had_quota_error) — второй элемент говорит, была ли
+        ошибка квоты/429 (пригодится для решения о fallback на основную модель).
+        """
+        payload = _build_payload(model_name)
+        tried_keys: set[str] = set()
+        last_err = ""
+        had_quota = False
+        while True:
+            key_obj = await pool.next_key_async(model_name)
+            if key_obj is None or key_obj.key in tried_keys:
+                break
+            tried_keys.add(key_obj.key)
+
+            res, err, is_quota = await _try_key(key_obj.key, client_kwargs, url, model_name, payload)
+            if res is not None and res.ok:
+                pool.record_usage(key_obj.key)
+                if project_id:
+                    storage.cache_set(project_id, content_hash, {
+                        "fit": res.fit, "reason": res.reason, "draft": res.draft,
+                        "price": res.price, "term": res.term, "verdict": res.verdict,
+                    })
+                return res, had_quota
+            if is_quota:
+                had_quota = True
+                seconds = COOLDOWN_LONG_SEC if ("суточ" in (err or "").lower() or "daily" in (err or "").lower()) else COOLDOWN_SHORT_SEC
+                pool.mark_cooldown(key_obj.key, seconds, err or "quota/rate limit", model=model_name)
+                last_err = err or f"ключ {key_obj.masked} исчерпан квоту"
+                logger.warning("Ключ %s на кулдаун %s сек (модель=%s): %s", key_obj.masked, seconds, model_name, last_err)
+                continue
+            last_err = err or (res.error if res else None) or f"ключ {key_obj.masked} вернул ошибку"
             continue
-        # Не-квота ошибка (в т.ч. 503 после исчерпания ретраев) — пробуем следующий ключ
-        last_err = err or f"ключ {key_obj.masked} вернул ошибку"
-        continue
 
-    return AIResult(ok=False, error=last_err or "Все ключи пула исчерпаны")
+        return AIResult(ok=False, error=last_err or "Все ключи пула исчерпаны"), had_quota
+
+    res, had_quota = await _attempt(effective_model)
+
+    # Автофоллбэк на основную модель при ошибках модели перегенерации (429, 404, таймаут, сеть)
+    if (not res.ok and (had_quota or _needs_model_fallback(res.error)) and effective_model != config.AI_MODEL):
+        logger.warning("Модель %s вернула ошибку '%s', перехожу на основную %s", effective_model, res.error, config.AI_MODEL)
+        res, _ = await _attempt(config.AI_MODEL)
+
+    return res

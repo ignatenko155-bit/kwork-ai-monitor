@@ -210,6 +210,8 @@ async def main() -> None:
     logger.info("One-time jobs reset: removed %d records", removed)
     removed_hh = storage.run_one_time_hh_habr_reset(marker_key="reset_jobs_v10")
     logger.info("One-time hh.ru/habr.com reset: removed %d records", removed_hh)
+    removed_cache = storage.run_one_time_ai_cache_reset(marker_key="reset_jobs_v11")
+    logger.info("One-time ai_cache reset: cleared %d rows", removed_cache)
     config.load_filters()
     user_settings.ensure_user_settings(config.ADMIN_CHAT_ID)
 

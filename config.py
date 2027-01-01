@@ -125,6 +125,10 @@ elif _deepseek_fallback:
 else:
     AI_MODEL = DEFAULT_AI_MODEL
 
+# --- Модель для перегенерации отклика («Переписать отклик») ---
+_ai_rewrite_model = (os.getenv("AI_REWRITE_MODEL") or "").strip()
+AI_REWRITE_MODEL: str = _ai_rewrite_model
+
 class ConfigError(RuntimeError):
     """Ошибка конфигурации."""
 

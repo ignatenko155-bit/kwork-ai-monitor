@@ -177,6 +177,39 @@ def run_one_time_hh_habr_reset(marker_key: str = "reset_jobs_v10", db_path=None)
     finally:
         conn.close()
 
+
+def run_one_time_ai_cache_reset(marker_key: str = "reset_jobs_v11", db_path=None) -> int:
+    """Одноразовая очистка только таблицы ai_cache при сбросе версии промпта/постобработки.
+
+    Не затрагивает таблицы seen, user_settings, user_stats и прочие ключи meta.
+    Маркер marker_key в таблице meta гарантирует однократное выполнение.
+    Возвращает количество удалённых строк из ai_cache.
+    """
+    conn = get_db(db_path)
+    try:
+        already = conn.execute(
+            "SELECT 1 FROM meta WHERE key = ?", (marker_key,)
+        ).fetchone()
+        if already:
+            return 0
+
+        cur = conn.execute("DELETE FROM ai_cache")
+        removed = cur.rowcount
+
+        conn.execute(
+            "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
+            (marker_key, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+        logger.info("One-time ai_cache reset: cleared %d rows (marker=%s)", removed, marker_key)
+        return removed
+    except Exception as e:
+        logger.error("One-time ai_cache reset failed: %s", e)
+        return 0
+    finally:
+        conn.close()
+
+
 def is_handled(pid, db_path=None):
     conn = get_db(db_path)
     try:

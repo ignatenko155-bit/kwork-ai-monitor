@@ -950,6 +950,8 @@ async def cb_card_rewrite(callback: CallbackQuery) -> None:
         await callback.answer("Проект не найден в базе", show_alert=True)
         return
     s = user_settings.get_user_settings(chat_id)
+    # Модель для перегенерации отклика («Переписать отклик») с автофоллбэком на основную AI_MODEL
+    rewrite_model = ai_client.resolve_rewrite_model()
     res = await ai_client.evaluate_project(
         title=proj.get("title") or "",
         description=proj.get("description") or "",
@@ -957,6 +959,7 @@ async def cb_card_rewrite(callback: CallbackQuery) -> None:
         project_id=str(pid),
         user_stack=s["user_stack"],
         source=proj.get("source", "kwork"),
+        model=rewrite_model,
     )
     if not res.ok:
         if callback.message is not None:
@@ -964,6 +967,8 @@ async def cb_card_rewrite(callback: CallbackQuery) -> None:
         else:
             await callback.answer(f"ИИ не ответил: {res.error or 'ошибка'}", show_alert=True)
         return
+    # Защита от галлюцинаций при перегенерации отклика («Переписать отклик»)
+    res.draft = ai_client.sanitize_draft(res.draft)
     storage.set_ai_fields(
         pid=str(pid), fit=res.fit, reason=res.reason, draft=res.draft,
         verdict=res.verdict, risk=res.risk, draft_reply=res.draft_reply,
