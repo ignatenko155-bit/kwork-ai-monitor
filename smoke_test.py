@@ -628,7 +628,7 @@ def test_run_one_time_hh_habr_reset() -> None:
     conn.row_factory = sqlite3.Row
     seen_rows = {r["id"]: r["url"] for r in conn.execute("SELECT id, url FROM seen").fetchall()}
     cache_rows = [r["project_id"] for r in conn.execute("SELECT project_id FROM ai_cache").fetchall()]
-    flag = conn.execute("SELECT value FROM meta WHERE key = 'reset_jobs_v9'").fetchone()
+    flag = conn.execute("SELECT value FROM meta WHERE key = 'reset_jobs_v10'").fetchone()
     conn.close()
 
     assert "k1" in seen_rows, seen_rows  # kwork не удалён
@@ -638,7 +638,7 @@ def test_run_one_time_hh_habr_reset() -> None:
     assert "k1" in cache_rows, cache_rows  # кэш kwork не удалён
     assert "habr_1" not in cache_rows, cache_rows  # кэш habr удалён
     assert "hh_1" not in cache_rows, cache_rows  # кэш hh удалён
-    assert flag is not None, f"Маркер reset_jobs_v9 должен быть записан в meta, got {flag}"
+    assert flag is not None, f"Маркер reset_jobs_v10 должен быть записан в meta, got {flag}"
 
     # Повторный вызов — должен вернуть 0 (уже применено)
     removed2 = storage.run_one_time_hh_habr_reset(db_path=legacy_path)
