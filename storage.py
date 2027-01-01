@@ -92,14 +92,14 @@ def migrate_reset_jobs_v2(db_path=None) -> None:
         conn.close()
 
 
-def run_one_time_jobs_reset(marker_key: str = "reset_jobs_v3_detailed_drafts", db_path=None) -> int:
-    """Одноразовый сброс вакансий (habr.com / hh.ru) из seen при первом старте после обновления.
+def run_one_time_jobs_reset(marker_key: str = "reset_jobs_v4", db_path=None) -> int:
+    """Одноразовый сброс вакансий (habr.com / hh.ru) из seen и ai_cache при первом старте после обновления.
 
     Создаёт служебную таблицу app_migrations (key TEXT PRIMARY KEY, applied_at TEXT),
     если marker_key уже применён — возвращает 0 и ничего не делает.
     Иначе удаляет из seen только записи с url LIKE '%habr.com%' OR url LIKE '%hh.ru%',
-    не затрагивая заказы Kwork, user_settings, фильтры и ai_cache.
-    Возвращает количество удалённых строк.
+    очищает таблицу ai_cache, не затрагивая заказы Kwork, user_settings и фильтры.
+    Возвращает количество удалённых строк из seen.
     """
     conn = get_db(db_path)
     try:
@@ -118,12 +118,15 @@ def run_one_time_jobs_reset(marker_key: str = "reset_jobs_v3_detailed_drafts", d
         )
         removed = cur.rowcount
 
+        # Очищаем весь кэш ИИ, так как промпт изменился на v4 и все старые ответы устарели
+        conn.execute("DELETE FROM ai_cache")
+
         conn.execute(
             "INSERT OR IGNORE INTO app_migrations (key, applied_at) VALUES (?, ?)",
             (marker_key, datetime.now(timezone.utc).isoformat()),
         )
         conn.commit()
-        logger.info("One-time jobs reset: removed %d records (marker=%s)", removed, marker_key)
+        logger.info("One-time jobs reset: removed %d records from seen, cleared ai_cache (marker=%s)", removed, marker_key)
         return removed
     except Exception as e:
         logger.error("One-time jobs reset failed: %s", e)

@@ -553,11 +553,12 @@ def test_migrate_reset_jobs_v2() -> None:
 
 
 def test_run_one_time_jobs_reset() -> None:
-    """Проверка run_one_time_jobs_reset: удаляет только habr/hh по URL, не трогает kwork."""
+    """Проверка run_one_time_jobs_reset: удаляет только habr/hh по URL, очищает ai_cache, не трогает kwork."""
     import sqlite3
     legacy_path = Path(_TMPDIR) / "jobs_reset_test.db"
     conn = sqlite3.connect(legacy_path)
     conn.execute("CREATE TABLE seen (id TEXT PRIMARY KEY, title TEXT, url TEXT, first_seen TEXT, status TEXT, notified INTEGER DEFAULT 0, source TEXT)")
+    conn.execute("CREATE TABLE ai_cache (project_id TEXT PRIMARY KEY, content_hash TEXT, response TEXT, created_at TEXT)")
     conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
     conn.execute("CREATE TABLE user_settings (chat_id INTEGER PRIMARY KEY, is_active INTEGER DEFAULT 1)")
     conn.executemany("INSERT INTO seen (id, title, url, first_seen, status, notified, source) VALUES (?, ?, ?, ?, ?, ?, ?)", [
@@ -565,24 +566,31 @@ def test_run_one_time_jobs_reset() -> None:
         ("h1", "Habr вакансия", "https://career.habr.com/vacancy/1", "2027-01-01", "found", 0, "habr"),
         ("hh1", "hh.ru вакансия", "https://hh.ru/vacancy/1", "2027-01-01", "found", 0, "hh"),
     ])
+    conn.executemany("INSERT INTO ai_cache (project_id, content_hash, response, created_at) VALUES (?, ?, ?, ?)", [
+        ("k1", "hash1", '{"fit": "high"}', "2027-01-01"),
+        ("habr_1", "hash2", '{"fit": "high"}', "2027-01-01"),
+        ("hh_1", "hash3", '{"fit": "high"}', "2027-01-01"),
+    ])
     conn.commit()
     conn.close()
 
-    # Первый вызов — должен удалить 2 записи (habr + hh)
+    # Первый вызов — должен удалить 2 записи из seen (habr + hh) и очистить ai_cache
     removed = storage.run_one_time_jobs_reset(db_path=legacy_path)
     assert removed == 2, f"Ожидалось 2 удаления, got {removed}"
 
     conn = sqlite3.connect(legacy_path)
     conn.row_factory = sqlite3.Row
     seen_rows = {r["id"]: r["url"] for r in conn.execute("SELECT id, url FROM seen").fetchall()}
-    flag = conn.execute("SELECT 1 FROM app_migrations WHERE key = 'reset_jobs_v3_detailed_drafts'").fetchone()
+    cache_rows = [r["project_id"] for r in conn.execute("SELECT project_id FROM ai_cache").fetchall()]
+    flag = conn.execute("SELECT 1 FROM app_migrations WHERE key = 'reset_jobs_v4'").fetchone()
     conn.close()
 
     assert "k1" in seen_rows, seen_rows  # kwork не удалён
     assert seen_rows["k1"] == "https://kwork.ru/projects/1", seen_rows
     assert "h1" not in seen_rows, seen_rows  # habr удалён
     assert "hh1" not in seen_rows, seen_rows  # hh удалён
-    assert flag is not None, "Маркер сброса должен быть записан в app_migrations"
+    assert cache_rows == [], cache_rows  # ai_cache очищен полностью
+    assert flag is not None, "Маркер reset_jobs_v4 должен быть записан в app_migrations"
 
     # Повторный вызов — должен вернуть 0 (уже применено)
     removed2 = storage.run_one_time_jobs_reset(db_path=legacy_path)
