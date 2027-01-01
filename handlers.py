@@ -227,16 +227,30 @@ def _cb_chat_id(callback: CallbackQuery) -> int:
 
 
 async def _edit_or_answer(callback: CallbackQuery, text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
-    """Редактирует сообщение с кнопками, а если недоступно — шлёт новое в чат."""
+    """Редактирует сообщение с кнопками, а если недоступно — шлёт новое в чат.
+
+    ReplyKeyboardMarkup нельзя передавать в edit_text (только InlineKeyboardMarkup или None).
+    Если передана reply-клавиатура — текст редактируется без клавиатуры, а клавиатура
+    отправляется отдельным сообщением.
+    """
+    from aiogram.types import ReplyKeyboardMarkup
     msg = callback.message
     chat_id = _cb_chat_id(callback)
+    is_reply_kb = isinstance(reply_markup, ReplyKeyboardMarkup)
     if isinstance(msg, Message):
-        await msg.edit_text(text, reply_markup=reply_markup, link_preview_options=NO_PREVIEW)
+        await msg.edit_text(
+            text, reply_markup=None if is_reply_kb else reply_markup, link_preview_options=NO_PREVIEW
+        )
+        if is_reply_kb:
+            await callback.bot.send_message(chat_id=chat_id, text=" ", reply_markup=reply_markup)
     else:
         if callback.bot is None:
             await callback.answer("Сообщение недоступно", show_alert=True)
             return
-        await callback.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup, link_preview_options=NO_PREVIEW)
+        if is_reply_kb:
+            await callback.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup, link_preview_options=NO_PREVIEW)
+        else:
+            await callback.bot.send_message(chat_id=chat_id, text=text, reply_markup=reply_markup, link_preview_options=NO_PREVIEW)
 
 
 # =====================================================================
@@ -360,7 +374,12 @@ async def cmd_check_now(message: Message) -> None:
         for src, c in stats["src_counts"].items():
             label = {"kwork": "Kwork", "habr": "Хабр Карьера", "hh": "hh.ru"}.get(src, src)
             lines.append(f"• {label}: проверено {c['checked']}, отсеяно {c['filtered']}, прошло ИИ {c['ai_passed']}")
-        await msg.edit_text("\n".join(lines), reply_markup=keyboards.main_reply_keyboard(s["is_active"]))
+        await msg.delete()
+        await message.answer(
+            "\n".join(lines),
+            reply_markup=keyboards.main_reply_keyboard(s["is_active"]),
+            link_preview_options=NO_PREVIEW,
+        )
     except Exception as e:
         await msg.edit_text(f"❌ Ошибка при проверке: {html.escape(str(e))}")
 
