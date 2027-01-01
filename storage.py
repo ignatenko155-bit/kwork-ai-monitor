@@ -64,7 +64,29 @@ def init_db(db_path=None):
             except Exception: pass
         conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('paused', '0')")
         conn.commit()
+        migrate_reset_jobs_v2(db_path)
     finally: conn.close()
+
+
+def migrate_reset_jobs_v2(db_path=None) -> None:
+    """Одноразовая миграция: при первом запуске после обновления удаляет из seen и ai_cache
+    все записи с source in ('habr', 'hh'), но не трогает kwork, user_settings и настройки фильтров.
+    Флаг migration_reset_jobs_v2 в meta предотвращает повторную очистку."""
+    conn = get_db(db_path)
+    try:
+        flag = conn.execute("SELECT value FROM meta WHERE key = 'migration_reset_jobs_v2'").fetchone()
+        if flag and flag["value"] == "1":
+            return
+        # Удаляем вакансии habr/hh из seen
+        conn.execute("DELETE FROM seen WHERE source IN ('habr', 'hh')")
+        # Удаляем кэш ИИ для вакансий habr/hh (project_id начинается с habr_ или hh_)
+        conn.execute("DELETE FROM ai_cache WHERE project_id LIKE 'habr_%' OR project_id LIKE 'hh_%'")
+        conn.execute("INSERT OR IGNORE INTO meta (key, value) VALUES ('migration_reset_jobs_v2', '1')")
+        conn.commit()
+    except Exception:
+        pass
+    finally:
+        conn.close()
 
 def is_handled(pid, db_path=None):
     conn = get_db(db_path)

@@ -84,6 +84,7 @@ async def run_monitor(bot: Bot) -> None:
                     budget=getattr(p, "budget", "") or getattr(p, "price_text", ""),
                     project_id=str(p.id),
                     user_stack=s["user_stack"],
+                    source=getattr(p, "source", "kwork"),
                 )
 
                 if not ai_res.ok and ai_res.limit_reached:

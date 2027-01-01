@@ -471,6 +471,87 @@ async def test_hh_vacancies_parsing() -> None:
     print("test_hh_vacancies_parsing passed")
 
 
+def test_source_badges() -> None:
+    """Проверка динамических бейджей источников в карточке."""
+    from ai_client import AIResult
+    p_kwork = parser.Project(id="k1", title="Тест kwork", description="desc", price_text="5000 ₽", price_val=5000, offers_count=1, buyer_wants_count=0, buyer_hire_rate=None, buyer_name="Test", url="https://kwork.ru/projects/1", source="kwork")
+    p_habr = parser.Project(id="h1", title="Тест habr", description="desc", price_text="Не указана", price_val=None, offers_count=0, buyer_wants_count=0, buyer_hire_rate=None, buyer_name="Хабр", url="https://career.habr.com/vacancy/1", source="habr")
+    p_hh = parser.Project(id="hh1", title="Тест hh", description="desc", price_text="150 000 ₽", price_val=150000, offers_count=0, buyer_wants_count=0, buyer_hire_rate=None, buyer_name="hh.ru", url="https://hh.ru/vacancy/1", source="hh")
+
+    ai_ok = AIResult(fit="high", reason="Отличное совпадение", draft="Здравствуйте! Готов приступить.", price="150000 ₽", term="Удалённо / Полный день", fit_score=9, ok=True)
+
+    card_kwork = notifier.format_project_card(p_kwork, ai_ok)
+    assert "🟢 Kwork" in card_kwork, card_kwork
+    assert "Отклики:" in card_kwork, card_kwork  # для kwork отклики показываются
+
+    card_habr = notifier.format_project_card(p_habr, ai_ok)
+    assert "🔵 Хабр Карьера" in card_habr, card_habr
+    assert "Отклики:" not in card_habr, card_habr  # для вакансий нет откликов
+
+    card_hh = notifier.format_project_card(p_hh, ai_ok)
+    assert "🔴 hh.ru" in card_hh, card_hh
+    assert "Отклики:" not in card_hh, card_hh
+    assert "💰 <b>Зарплата:</b>" in card_hh, card_hh
+    assert "150 000" in card_hh, card_hh
+
+    # Вакансия без зарплаты (ИИ не указал цену)
+    p_hh_no = parser.Project(id="hh2", title="Тест hh без зп", description="desc", price_text="Не указана", price_val=None, offers_count=0, buyer_wants_count=0, buyer_hire_rate=None, buyer_name="hh.ru", url="https://hh.ru/vacancy/2", source="hh")
+    ai_no_price = AIResult(fit="high", reason="Отличное совпадение", draft="Здравствуйте! Готов приступить.", price="", term="Удалённо / Полный день", fit_score=9, ok=True)
+    card_hh_no = notifier.format_project_card(p_hh_no, ai_no_price)
+    assert "Зарплата:</b> Не указанa" in card_hh_no, card_hh_no
+    print("test_source_badges passed")
+
+
+def test_migrate_reset_jobs_v2() -> None:
+    """Однаразовая миграция: удаляет habr/hh записи из seen и ai_cache, не трогает kwork."""
+    import sqlite3
+    legacy_path = Path(_TMPDIR) / "migration_test.db"
+    conn = sqlite3.connect(legacy_path)
+    conn.execute("CREATE TABLE seen (id TEXT PRIMARY KEY, title TEXT, source TEXT, first_seen TEXT, status TEXT, notified INTEGER DEFAULT 0)")
+    conn.execute("CREATE TABLE ai_cache (project_id TEXT PRIMARY KEY, content_hash TEXT, response TEXT, created_at TEXT)")
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("CREATE TABLE user_settings (chat_id INTEGER PRIMARY KEY, is_active INTEGER DEFAULT 1)")
+    conn.executemany("INSERT INTO seen (id, title, source, first_seen, status, notified) VALUES (?, ?, ?, ?, ?, ?)", [
+        ("k1", "Kwork заказ", "kwork", "2027-01-01", "sent", 1),
+        ("habr_1", "Habr вакансия", "habr", "2027-01-01", "found", 0),
+        ("hh_1", "hh.ru вакансия", "hh", "2027-01-01", "found", 0),
+    ])
+    conn.executemany("INSERT INTO ai_cache (project_id, content_hash, response, created_at) VALUES (?, ?, ?, ?)", [
+        ("habr_1", "hash1", '{"fit": "high"}', "2027-01-01"),
+        ("hh_1", "hash2", '{"fit": "high"}', "2027-01-01"),
+        ("k1", "hash3", '{"fit": "high"}', "2027-01-01"),
+    ])
+    conn.commit()
+    conn.close()
+
+    storage.migrate_reset_jobs_v2(db_path=legacy_path)
+
+    conn = sqlite3.connect(legacy_path)
+    conn.row_factory = sqlite3.Row
+    seen_rows = {r["id"]: r["source"] for r in conn.execute("SELECT id, source FROM seen").fetchall()}
+    cache_rows = [r["project_id"] for r in conn.execute("SELECT project_id FROM ai_cache").fetchall()]
+    flag = conn.execute("SELECT value FROM meta WHERE key = 'migration_reset_jobs_v2'").fetchone()
+    conn.close()
+
+    assert "k1" in seen_rows, seen_rows  # kwork не удалён
+    assert seen_rows["k1"] == "kwork", seen_rows
+    assert "habr_1" not in seen_rows, seen_rows  # habr удалён
+    assert "hh_1" not in seen_rows, seen_rows  # hh удалён
+    assert "k1" in cache_rows, cache_rows  # кэш kwork не удалён
+    assert "habr_1" not in cache_rows, cache_rows  # кэш habr удалён
+    assert "hh_1" not in cache_rows, cache_rows  # кэш hh удалён
+    assert flag is not None and flag["value"] == "1", flag
+
+    # Повторный вызов не должен ничего изменить (флаг уже установлен)
+    storage.migrate_reset_jobs_v2(db_path=legacy_path)
+    conn = sqlite3.connect(legacy_path)
+    conn.row_factory = sqlite3.Row
+    seen_rows2 = {r["id"]: r["source"] for r in conn.execute("SELECT id, source FROM seen").fetchall()}
+    conn.close()
+    assert seen_rows2 == seen_rows, f"Повторная миграция изменила базу: {seen_rows2} != {seen_rows}"
+    print("test_migrate_reset_jobs_v2 passed")
+
+
 async def test_source_toggle() -> None:
     """Переключатели источников в user_settings."""
     chat_id = 555555
@@ -548,6 +629,8 @@ async def main() -> None:
     await test_ai_rpm_throttling()
     await test_filters_strict_senior()
     test_hh_user_agent()
+    test_source_badges()
+    test_migrate_reset_jobs_v2()
     print("Все smoke-тесты успешно пройдены!")
 
 

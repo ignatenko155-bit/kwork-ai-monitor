@@ -956,6 +956,7 @@ async def cb_card_rewrite(callback: CallbackQuery) -> None:
         budget=proj.get("budget") or "",
         project_id=str(pid),
         user_stack=s["user_stack"],
+        source=proj.get("source", "kwork"),
     )
     if not res.ok:
         if callback.message is not None:

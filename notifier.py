@@ -25,7 +25,7 @@ FIT_LABELS = {
 
 SOURCE_BADGES = {
     "kwork": "🟢 Kwork",
-    "habr": "🟣 Хабр Карьера",
+    "habr": "🔵 Хабр Карьера",
     "hh": "🔴 hh.ru",
 }
 
@@ -58,7 +58,7 @@ def truncate_html(text: str, max_len: int = 4096) -> str:
     suffix = "..." + "".join(f"</{t}>" for t in reversed(stack))
     return cut.rstrip() + suffix
 
-def _ai_block(ai: AIResult) -> str:
+def _ai_block(ai: AIResult, source: str = "kwork") -> str:
     if not ai.ok:
         err_msg = html.escape(str(ai.error or "Неизвестная ошибка"))
         return f"AI ERROR: ⚠️ <b>ИИ не ответил:</b> <code>{err_msg}</code>"
@@ -71,8 +71,12 @@ def _ai_block(ai: AIResult) -> str:
     lines = [f"{icon} <b>Совпадение:</b> {label} (оценка: {ai.fit_score}/10)"]
     price = html.escape((ai.price or "")[:100])
     term = html.escape((ai.term or "")[:100])
-    if price:
-        lines.append(f"💰 <b>Рекомендуемая цена:</b> {price}")
+    if source in ("habr", "hh"):
+        price_value = price if price else "Не указанa"
+        lines.append(f"💰 <b>Зарплата:</b> {price_value}")
+    else:
+        if price:
+            lines.append(f"💰 <b>Рекомендуемая цена:</b> {price}")
     if term:
         lines.append(f"⏱ <b>Срок:</b> {term}")
     lines += [
@@ -104,7 +108,10 @@ def format_project_card(p: Project, ai: AIResult, priority: bool = False) -> str
     
     budget_val = html.escape(str(getattr(p, "budget", "") or getattr(p, "price_text", "") or ""))
     budget_str = f"💰 <b>Бюджет:</b> {budget_val}" if budget_val else ""
-    offers_str = f"👥 <b>Отклики:</b> {p.offers_count}" if p.offers_count is not None else ""
+    # Для вакансий Хабр Карьера / hh.ru не выводим строку "Отклики: 0"
+    offers_str = ""
+    if source not in ("habr", "hh") and p.offers_count is not None:
+        offers_str = f"👥 <b>Отклики:</b> {p.offers_count}"
     meta_parts = [x for x in [budget_str, offers_str] if x]
     meta = " | ".join(meta_parts)
     
@@ -116,7 +123,7 @@ def format_project_card(p: Project, ai: AIResult, priority: bool = False) -> str
     if len(descr_raw) > 600:
         descr += "..."
         
-    ai_text = _ai_block(ai)
+    ai_text = _ai_block(ai, source=source)
     
     card_parts = [header, title]
     if meta:

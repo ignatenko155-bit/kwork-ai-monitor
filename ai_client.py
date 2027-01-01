@@ -18,6 +18,9 @@ QUOTA_ERROR_MARKERS = ("429", "RESOURCE_EXHAUSTED", "quota", "rate limit", "rate
 COOLDOWN_SHORT_SEC = 60      # минутная ошибка
 COOLDOWN_LONG_SEC = 3600     # суточная ошибка
 
+# Версия промпта — добавляется в хэш кэша, чтобы старые ответы не переиспользовались
+PROMPT_VERSION = "v2_jobs"
+
 SYSTEM_PROMPT_PREFIX = """Ты — Илья, начинающий русскоязычный фрилансер-разработчик на Kwork.
 Твоя задача — проанализировать заказ клиента и составить качественный отклик.
 
@@ -59,9 +62,34 @@ SYSTEM_PROMPT_SUFFIX = """Требования к черновику откли�
 """
 
 
-def build_system_prompt(user_stack: str) -> str:
-    """Собирает системный промпт: общие правила + стек пользователя + требования к ответу."""
+def build_system_prompt(user_stack: str, source: str = "kwork") -> str:
+    """Собирает системный промпт: общие правила + стек пользователя + требования к ответу.
+    
+    Для kwork — оценка как разовый фриланс-заказ.
+    Для habr/hh — оценка как вакансия на постоянную/проектную работу или стажировку.
+    """
     stack = (user_stack or "").strip() or DEFAULT_USER_STACK
+    if source in ("habr", "hh"):
+        return (
+            SYSTEM_PROMPT_PREFIX + "\n"
+            "Источник: вакансия с доски объявлений (Хабр Карьера / hh.ru). "
+            "Оценивай как вакансию на постоянную или проектную работу / стажировку для Junior/Intern "
+            "Python-разработчика, специалиста по AI-автоматизации, LLM API интеграциям, Telegram-ботам (aiogram 3) "
+            "или QA Automation (удалёнка или Красноярск).\n"
+            "Вакансии стажёра/джуна с подходящим стеком должны получать высокую оценку (8–10/10).\n"
+            + stack + "\n"
+            "Верни строго JSON со следующими полями:\n"
+            "{\n"
+            '  "fit": "high" | "medium" | "low",\n'
+            '  "reason": "Краткое обоснование оценки на русском (1-2 предложения)",\n'
+            '  "price": "Зарплата из вакансии (например, 150000 ₽) или «По договорённости», если не указана",\n'
+            '  "recommended_bid": "пустая строка (не требуется для вакансий)",\n'
+            '  "term": "Формат и занятость (например, «Удалённо / Полный день») или «По договорённости»",\n'
+            '  "draft": "Живое конкретное сопроводительное письмо для HR от первого лица с упором на реальный стек "\n'
+            '         "(Python, FastAPI, aiogram 3, LLM API, SQLite/PostgreSQL, Docker, GitHub), без воды и без фриланс-шаблонов. "\n'
+            '         2-3 предложения.\n'
+            "}\n"
+        )
     return SYSTEM_PROMPT_PREFIX + stack + "\n" + SYSTEM_PROMPT_SUFFIX
 
 @dataclass
@@ -489,7 +517,7 @@ async def _try_key(api_key: str, client_kwargs: dict, url: str, model: str, payl
     return None, last_err or "Unknown AI error", False
 
 
-async def evaluate_project(title: str, description: str, budget: str = "", project_id: str = "", user_stack: str = "") -> AIResult:
+async def evaluate_project(title: str, description: str, budget: str = "", project_id: str = "", user_stack: str = "", source: str = "kwork") -> AIResult:
     if not config.AI_ENABLED:
         return AIResult(ok=False, error="ИИ отключен в конфигурации")
 
@@ -510,8 +538,8 @@ async def evaluate_project(title: str, description: str, budget: str = "", proje
             )
 
     user_content = f"Заголовок: {title}\nБюджет: {budget}\nОписание:\n{description}"
-    system_prompt = build_system_prompt(user_stack)
-    content_hash = hashlib.sha256((user_content + "\n---\n" + system_prompt).encode("utf-8")).hexdigest()
+    system_prompt = build_system_prompt(user_stack, source=source)
+    content_hash = hashlib.sha256((f"{PROMPT_VERSION}\n{user_content}\n---\n{system_prompt}").encode("utf-8")).hexdigest()
 
     if project_id:
         cached = storage.cache_get(project_id, content_hash)
