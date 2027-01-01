@@ -399,35 +399,39 @@ async def test_habr_rss_parsing() -> None:
 
 
 async def test_hh_vacancies_parsing() -> None:
-    """Парсинг mock-JSON ответа api.hh.ru с зарплатой и area=54."""
-    hh_json = {
-        "items": [
-            {
-                "id": "987654321",
-                "name": "Python разработчик Telegram ботов",
-                "description": "Нужен бот на aiogram, удалённо.",
-                "salary": {"from": 150000, "to": 250000, "currency": "RUR"},
-                "area": {"name": "Красноярск"},
-                "published_at": "2027-01-02T10:00:00+0300",
-                "alternate_url": "https://hh.ru/vacancy/987654321",
-            },
-            {
-                "id": "111222333",
-                "name": "Senior C# .NET разработчик",
-                "description": "Энтерпрайз на C#.",
-                "salary": None,
-                "area": {"name": "Москва"},
-                "published_at": "2027-01-02T09:00:00+0300",
-                "alternate_url": "https://hh.ru/vacancy/111222333",
-            },
-        ]
-    }
+    """Парсинг mock-RSS hh.ru с зарплатой и префиксом hh_."""
+    rss_xml = """<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0">
+      <channel>
+        <item>
+          <title>Python разработчик Telegram ботов, 150 000 - 250 000 ₽</title>
+          <link>https://hh.ru/vacancy/987654321</link>
+          <guid>987654321</guid>
+          <description>Нужен бот на aiogram, удалённо. Зарплата 150 000 - 250 000 ₽.</description>
+          <pubDate>Mon, 02 Jan 2027 12:00:00 +0300</pubDate>
+        </item>
+        <item>
+          <title>Senior C# .NET разработчик</title>
+          <link>https://hh.ru/vacancy/111222333</link>
+          <guid>111222333</guid>
+          <description>Энтерпрайз на C#.</description>
+          <pubDate>Mon, 02 Jan 2027 10:00:00 +0300</pubDate>
+        </item>
+        <item>
+          <title>Python AI интегратор (зарплата не указана)</title>
+          <link>https://hh.ru/vacancy/222333444</link>
+          <guid>222333444</guid>
+          <description>Интеграция LLM, зарплата по договорённости.</description>
+          <pubDate>Mon, 02 Jan 2027 09:00:00 +0300</pubDate>
+        </item>
+      </channel>
+    </rss>"""
 
     calls: list = []
 
     def handler(request: httpx.Request, n: int) -> httpx.Response:
         calls.append(request)
-        return httpx.Response(200, json=hh_json)
+        return httpx.Response(200, content=rss_xml.encode("utf-8"), headers={"content-type": "application/rss+xml"})
 
     # Подменем AsyncClient в модуле parser (сохраняем оригинал, чтобы избежать рекурсии)
     orig_async_client = httpx.AsyncClient
@@ -452,10 +456,16 @@ async def test_hh_vacancies_parsing() -> None:
         assert res.status == "ok", res.detail
         ids = [p.id for p in res.projects]
         assert "hh_987654321" in ids, ids
+        assert "hh_111222333" in ids, ids
+        assert "hh_222333444" in ids, ids
         py = [p for p in res.projects if p.id == "hh_987654321"][0]
         assert py.price_val == 150000, py.price_val
         assert py.price_text and "150 000" in py.price_text, py.price_text
         assert py.source == "hh", py.source
+        # Вакансия без зарплаты
+        no_sal = [p for p in res.projects if p.id == "hh_222333444"][0]
+        assert no_sal.price_text == "Не указана", no_sal.price_text
+        assert no_sal.price_val is None, no_sal.price_val
     finally:
         parser.httpx.AsyncClient = orig_async_client
     print("test_hh_vacancies_parsing passed")
@@ -512,9 +522,10 @@ async def test_filters_strict_senior() -> None:
 
 
 def test_hh_user_agent() -> None:
-    """User-Agent для hh.ru не стандартный httpx."""
-    src = (_BASE / "parser.py").read_text(encoding="utf-8")
-    assert "KworkAIMonitor/1.0 (ignatenko_155@mail.ru)" in src, "User-Agent hh.ru должен быть KworkAIMonitor"
+    """User-Agent для hh.ru RSS — браузерный, не стандартный httpx."""
+    assert "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" in config.HH_RSS_HEADERS["User-Agent"], "User-Agent hh.ru должен быть браузерным"
+    assert "application/rss+xml" in config.HH_RSS_HEADERS["Accept"]
+    assert "ru-RU" in config.HH_RSS_HEADERS["Accept-Language"]
     print("test_hh_user_agent passed")
 
 

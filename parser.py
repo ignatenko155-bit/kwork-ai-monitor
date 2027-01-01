@@ -322,103 +322,93 @@ async def fetch_habr_rss(urls: list[str] | None = None) -> FetchResult:
 # hh.ru (официальный REST API)
 # =====================================================================
 
-def _hh_salary_text(salary: dict | None) -> str:
-    if not salary:
-        return "По договоренности"
-    try:
-        frm = salary.get("from")
-        to = salary.get("to")
-        cur = salary.get("currency") or "RUR"
-        parts = []
-        if frm:
-            parts.append(f"{int(frm):,}".replace(",", " "))
-        if to:
-            parts.append(f"до {int(to):,}".replace(",", " "))
-        if parts:
-            return f"{' - '.join(parts)} {cur}"
-        return "По договоренности"
-    except Exception:
-        return "По договоренности"
+_HH_SALARY_RE_RANGE = re.compile(r"(\d[\d\s]*)\s*[-–]\s*(\d[\d\s]*)\s*₽")
+_HH_SALARY_RE_FROM = re.compile(r"от\s+(\d[\d\s]*)\s*₽", re.IGNORECASE)
+_HH_SALARY_RE_SINGLE = re.compile(r"(\d[\d\s]*)\s*₽")
 
 
-def _hh_price_val(salary: dict | None) -> float | None:
-    if not salary:
-        return None
-    try:
-        frm = salary.get("from")
-        to = salary.get("to")
-        if frm is not None:
-            return float(frm)
-        if to is not None:
-            return float(to)
-    except (TypeError, ValueError):
-        pass
-    return None
+def _hh_salary_from_text(text: str) -> tuple[str, float | None]:
+    """Извлекает зарплату из текста заголовка/описания hh.ru RSS.
+    Возвращает (price_text, price_val). Если зарплата не найдена — ("Не указана", None).
+    """
+    if not text:
+        return "Не указана", None
+    m = _HH_SALARY_RE_RANGE.search(text)
+    if m:
+        lo = int(m.group(1).replace(" ", ""))
+        hi = int(m.group(2).replace(" ", ""))
+        return f"{lo:,} – {hi:,} ₽".replace(",", " "), float(lo)
+    m = _HH_SALARY_RE_FROM.search(text)
+    if m:
+        lo = int(m.group(1).replace(" ", ""))
+        return f"от {lo:,} ₽".replace(",", " "), float(lo)
+    m = _HH_SALARY_RE_SINGLE.search(text)
+    if m:
+        val = int(m.group(1).replace(" ", ""))
+        return f"{val:,} ₽".replace(",", " "), float(val)
+    return "Не указана", None
 
 
 async def fetch_hh_vacancies() -> FetchResult:
-    """Парсит вакансии через https://api.hh.ru/vacancies (remote + Красноярск area=54)."""
-    # HeadHunter отклоняет стандартный User-Agent httpx — используем свой, как требует API hh.ru
+    """Парсит вакансии через открытый RSS-фид hh.ru (без токенов и регистрации)."""
     headers = dict(HEADERS)
-    headers["User-Agent"] = "KworkAIMonitor/1.0 (ignatenko_155@mail.ru)"
-    headers["Accept"] = "application/json"
+    headers.update(config.HH_RSS_HEADERS)
     all_projects: list[Project] = []
     seen_ids: set[str] = set()
     last_status = "ok"
     last_detail = ""
 
-    queries = [
-        {"text": config.HH_SEARCH_TEXT, "schedule": config.HH_SCHEDULE, "per_page": config.HH_PER_PAGE, "order_by": config.HH_ORDER_BY, "label": "remote"},
-        {"text": config.HH_SEARCH_TEXT, "area": config.HH_AREA_KRASNOYARSK, "per_page": config.HH_PER_PAGE, "order_by": config.HH_ORDER_BY, "label": "krasnoyarsk"},
-    ]
-
     try:
         async with httpx.AsyncClient(timeout=25.0, follow_redirects=True, headers=headers, trust_env=False, verify=config.get_ssl_verify()) as c:
-            for q in queries:
-                params = {k: v for k, v in q.items() if k != "label"}
+            for url in config.HH_RSS_URLS:
+                label = "remote" if "schedule=remote" in url else "krasnoyarsk"
                 try:
-                    resp = await c.get(config.HH_API_URL, params=params)
+                    resp = await c.get(url)
                     code, reason = resp.status_code, resp.reason_phrase
                     body = resp.text[:300]
-                    log.info("HH.ru HTTP %s %s | url=%s | params=%s | body=%s", code, reason, resp.url, params, body)
+                    log.info("HH.ru RSS HTTP %s %s | url=%s | body=%s", code, reason, url, body)
                     if code != 200:
                         last_status = "http_error"
-                        last_detail = f"hh.ru ({q['label']}): HTTP {code} {reason} | {body}"
+                        last_detail = f"hh.ru RSS ({label}): HTTP {code} {reason} | {body}"
                         continue
-                    data = resp.json()
-                    items = data.get("items") or []
+                    root = ET.fromstring(resp.text)
+                    items = root.findall(".//item")
                     count = 0
-                    for it in items:
-                        vid = str(it.get("id") or "")
+                    for item in items:
+                        guid = (item.findtext("guid") or "").strip()
+                        link = (item.findtext("link") or "").strip()
+                        title = clean_text(item.findtext("title"))
+                        descr = clean_text(item.findtext("description"))
+                        pub_date = _parse_habr_date(item.findtext("pubDate"))
+                        # ID вакансии из guid или ссылки link (https://hh.ru/vacancy/12345678 → 12345678)
+                        vid = guid or link
+                        m = re.search(r"/vacancy/(\d+)", vid)
+                        if m:
+                            vid = m.group(1)
+                        else:
+                            m2 = re.search(r"(\d{6,})", vid)
+                            vid = m2.group(1) if m2 else ""
                         if not vid:
                             continue
                         pid = f"hh_{vid}"
                         if pid in seen_ids:
                             continue
                         seen_ids.add(pid)
-                        title = clean_text(it.get("name") or "")
-                        descr = clean_text(it.get("description") or "")
-                        salary = it.get("salary") or {}
-                        price_text = _hh_salary_text(salary)
-                        price_val = _hh_price_val(salary)
-                        area = it.get("area") or {}
-                        area_name = area.get("name") or ""
-                        published = it.get("published_at") or ""
-                        url = it.get("alternate_url") or f"https://hh.ru/vacancy/{vid}"
+                        price_text, price_val = _hh_salary_from_text(f"{title} {descr}")
                         all_projects.append(Project(
-                            id=pid, title=title or "Вакансия hh.ru", description=descr,
+                            id=pid, title=title or "Вакансия hh.ru", description=descr or "",
                             price_text=price_text, price_val=price_val, offers_count=0,
-                            buyer_wants_count=0, buyer_hire_rate=None, buyer_name=area_name or "hh.ru",
-                            url=url, source="hh",
+                            buyer_wants_count=0, buyer_hire_rate=None, buyer_name="hh.ru",
+                            url=link or f"https://hh.ru/vacancy/{vid}", source="hh",
                         ))
                         count += 1
-                    last_detail = f"hh.ru ({q['label']}): вакансий {count}"
+                    last_detail = f"hh.ru RSS ({label}): вакансий {count}"
                 except Exception as e:
-                    log.exception("Ошибка hh.ru %s: %s", q["label"], e)
+                    log.exception("Ошибка hh.ru RSS %s: %s", label, e)
                     last_status = "error"
-                    last_detail = f"hh.ru ({q['label']}): {e}"
+                    last_detail = f"hh.ru RSS ({label}): {e}"
     except Exception as e:
-        log.exception("Ошибка цикла загрузки hh.ru: %s", e)
+        log.exception("Ошибка цикла загрузки hh.ru RSS: %s", e)
         return FetchResult(all_projects, "error", str(e))
 
     return FetchResult(all_projects, last_status, last_detail or f"вакансий: {len(all_projects)}")

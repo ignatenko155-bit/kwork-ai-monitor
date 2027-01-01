@@ -204,14 +204,17 @@ HABR_RSS_URL_PYTHON: str = (os.getenv("HABR_RSS_URL_PYTHON") or "https://career.
 HABR_RSS_URL_AI: str = (os.getenv("HABR_RSS_URL_AI") or "https://career.habr.com/vacancies/rss?remote=true&q=ai").strip()
 HABR_RSS_URLS: list[str] = [HABR_RSS_URL_PYTHON, HABR_RSS_URL_AI]
 
-# --- Источник: hh.ru (официальный REST API) ---
-HH_API_URL: str = (os.getenv("HH_API_URL") or "https://api.hh.ru/vacancies").strip()
-HH_SEARCH_TEXT: str = (os.getenv("HH_SEARCH_TEXT") or "Python OR aiogram OR LLM OR Playwright").strip()
-HH_PER_PAGE: int = _int_env("HH_PER_PAGE", 20)
-HH_ORDER_BY: str = (os.getenv("HH_ORDER_BY") or "publication_time").strip()
-HH_SCHEDULE: str = (os.getenv("HH_SCHEDULE") or "remote").strip()
-HH_AREA_KRASNOYARSK: str = (os.getenv("HH_AREA_KRASNOYARSK") or "54").strip()
-HH_USER_AGENT: str = (os.getenv("HH_USER_AGENT") or "KworkMonitor/1.0 (contact: admin@example.com)").strip()
+# --- Источник: hh.ru (открытый RSS-фид, работает без токенов) ---
+HH_RSS_URL_REMOTE: str = (os.getenv("HH_RSS_URL_REMOTE") or "https://hh.ru/search/vacancy/rss?text=Python+OR+aiogram+OR+LLM+OR+Playwright&schedule=remote&order_by=publication_time&items_on_page=20").strip()
+HH_RSS_URL_KRASNOYARSK: str = (os.getenv("HH_RSS_URL_KRASNOYARSK") or "https://hh.ru/search/vacancy/rss?text=Python+OR+aiogram+OR+LLM+OR+Playwright&area=54&order_by=publication_time&items_on_page=20").strip()
+HH_RSS_URLS: list[str] = [HH_RSS_URL_REMOTE, HH_RSS_URL_KRASNOYARSK]
+
+# Браузерные заголовки для hh.ru RSS (стандартный httpx UA блокируется)
+HH_RSS_HEADERS: dict[str, str] = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/rss+xml, application/xml, text/xml;q=0.9, */*;q=0.8",
+    "Accept-Language": "ru-RU,ru;q=0.9",
+}
 
 
 def load_filters() -> dict:
