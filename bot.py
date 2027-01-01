@@ -208,7 +208,7 @@ async def main() -> None:
     storage.init_db()
     removed = storage.run_one_time_jobs_reset(marker_key="reset_jobs_v6")
     logger.info("One-time jobs reset: removed %d records", removed)
-    removed_hh = storage.run_one_time_hh_habr_reset(marker_key="reset_jobs_v8")
+    removed_hh = storage.run_one_time_hh_habr_reset(marker_key="reset_jobs_v9")
     logger.info("One-time hh.ru/habr.com reset: removed %d records", removed_hh)
     config.load_filters()
     user_settings.ensure_user_settings(config.ADMIN_CHAT_ID)

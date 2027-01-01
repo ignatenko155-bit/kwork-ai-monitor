@@ -135,7 +135,7 @@ def run_one_time_jobs_reset(marker_key: str = "reset_jobs_v4", db_path=None) -> 
         conn.close()
 
 
-def run_one_time_hh_habr_reset(marker_key: str = "reset_jobs_v8", db_path=None) -> int:
+def run_one_time_hh_habr_reset(marker_key: str = "reset_jobs_v9", db_path=None) -> int:
     """Одноразовая автоочистка старых записей hh.ru и habr.com при старте бота.
 
     При отсутствии маркера marker_key в таблице meta удаляет из seen все записи

@@ -628,7 +628,7 @@ def test_run_one_time_hh_habr_reset() -> None:
     conn.row_factory = sqlite3.Row
     seen_rows = {r["id"]: r["url"] for r in conn.execute("SELECT id, url FROM seen").fetchall()}
     cache_rows = [r["project_id"] for r in conn.execute("SELECT project_id FROM ai_cache").fetchall()]
-    flag = conn.execute("SELECT value FROM meta WHERE key = 'reset_jobs_v8'").fetchone()
+    flag = conn.execute("SELECT value FROM meta WHERE key = 'reset_jobs_v9'").fetchone()
     conn.close()
 
     assert "k1" in seen_rows, seen_rows  # kwork не удалён
@@ -638,7 +638,7 @@ def test_run_one_time_hh_habr_reset() -> None:
     assert "k1" in cache_rows, cache_rows  # кэш kwork не удалён
     assert "habr_1" not in cache_rows, cache_rows  # кэш habr удалён
     assert "hh_1" not in cache_rows, cache_rows  # кэш hh удалён
-    assert flag is not None, f"Маркер reset_jobs_v8 должен быть записан в meta, got {flag}"
+    assert flag is not None, f"Маркер reset_jobs_v9 должен быть записан в meta, got {flag}"
 
     # Повторный вызов — должен вернуть 0 (уже применено)
     removed2 = storage.run_one_time_hh_habr_reset(db_path=legacy_path)
@@ -1144,6 +1144,53 @@ async def test_hh_work_format_from_html_codes() -> None:
         parser.httpx.AsyncClient = orig_async_client
 
 
+async def test_hh_work_format_from_html_escaped() -> None:
+    """work_format из HTML hh.ru с экранированными кавычками &quot;workFormats&quot;:[&quot;ON_SITE&quot;]."""
+    html_page = """
+    <html><body>
+    <script>
+    const state = {&quot;workFormats&quot;:[&quot;ON_SITE&quot;,&quot;HYBRID&quot;]};
+    </script>
+    <div data-qa="vacancy-description">
+    <p>Описание с экранированными кодами форматов работы.</p>
+    </div>
+    </body></html>
+    """
+
+    def handler(request: httpx.Request, n: int) -> httpx.Response:
+        if "api.hh.ru" in str(request.url):
+            return httpx.Response(403, text="Forbidden")
+        return httpx.Response(200, content=html_page.encode("utf-8"), headers={"content-type": "text/html"})
+
+    orig_async_client = httpx.AsyncClient
+
+    class _MockClient:
+        def __init__(self, *args, **kwargs):
+            kwargs.pop("transport", None)
+            self._inner = orig_async_client(
+                transport=httpx.MockTransport(lambda req: handler(req, 0)),
+                **kwargs,
+            )
+
+        async def __aenter__(self):
+            return self._inner
+
+        async def __aexit__(self, *args):
+            await self._inner.__aexit__(*args)
+
+        async def get(self, url, **kwargs):
+            return await self._inner.get(url, **kwargs)
+
+    parser.httpx.AsyncClient = _MockClient
+    try:
+        descr, wf = await parser.fetch_hh_vacancy_details("666", _MockClient())
+        assert wf == "на месте работодателя, гибрид", wf
+        assert descr and "Описание с экранированными кодами" in descr, descr
+        print("test_hh_work_format_from_html_escaped passed")
+    finally:
+        parser.httpx.AsyncClient = orig_async_client
+
+
 async def test_evaluate_project_with_term() -> None:
     """evaluate_project принимает опциональный term и передаёт его в промпт."""
     calls = set_transport(lambda req, n: httpx.Response(200, json=ai_response()))
@@ -1225,6 +1272,7 @@ async def main() -> None:
     await test_hh_work_format_from_html_data_qa()
     await test_hh_work_format_from_html_workformats()
     await test_hh_work_format_from_html_codes()
+    await test_hh_work_format_from_html_escaped()
     await test_evaluate_project_with_term()
     test_hh_deadline_formation()
     test_source_badges()

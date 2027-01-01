@@ -564,10 +564,17 @@ async def fetch_hh_vacancy_details(vacancy_id: str, client: httpx.AsyncClient) -
                 work_format = text
         else:
             # 2b. JSON-стейт workFormats (массив кодов: ON_SITE, REMOTE, HYBRID, FIELD_WORK)
-            m2 = re.search(r'"workFormats"\s*:\s*(\[[^\]]*\])', html_text)
+            # Поддерживаем &quot;workFormats&quot;, "workFormats" и \"workFormats\" (HTML-экранирование).
+            m2 = re.search(
+                r'(&quot;workFormats&quot;|"workFormats"|\\"workFormats\\")\s*:\s*(\[[^\]]*\])',
+                html_text,
+            )
             if m2:
                 try:
-                    wf_raw = json.loads(m2.group(1))
+                    raw_array = m2.group(2)
+                    # Заменяем HTML-сущности &quot; на обычные кавычки для корректного JSON-парсинга
+                    json_array = raw_array.replace("&quot;", '"')
+                    wf_raw = json.loads(json_array)
                     _WF_MAP = {
                         "ON_SITE": "на месте работодателя",
                         "REMOTE": "удалённо",
@@ -583,7 +590,27 @@ async def fetch_hh_vacancy_details(vacancy_id: str, client: httpx.AsyncClient) -
                     if names:
                         work_format = ", ".join(names)
                 except Exception:
-                    pass
+                    # Fallback: вытаскиваем коды через regex, если JSON не распался
+                    try:
+                        items = re.findall(
+                            r'&quot;([^&]+)&quot;|"([^"]+)"|\\"([^\\]+)\\"', raw_array
+                        )
+                        codes: list[str] = []
+                        for t in items:
+                            code = t[0] or t[1] or t[2]
+                            if code:
+                                codes.append(code.strip())
+                        _WF_MAP = {
+                            "ON_SITE": "на месте работодателя",
+                            "REMOTE": "удалённо",
+                            "HYBRID": "гибрид",
+                            "FIELD_WORK": "разъездной",
+                        }
+                        names = [_WF_MAP[c] for c in codes if c in _WF_MAP]
+                        if names:
+                            work_format = ", ".join(names)
+                    except Exception:
+                        pass
 
         descr = _hh_extract_description_from_html(html_text)
         log.info("hh.ru HTML %s | work_format=%s | описание=%s", vacancy_id, work_format,
