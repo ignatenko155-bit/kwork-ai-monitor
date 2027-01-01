@@ -552,6 +552,44 @@ def test_migrate_reset_jobs_v2() -> None:
     print("test_migrate_reset_jobs_v2 passed")
 
 
+def test_run_one_time_jobs_reset() -> None:
+    """Проверка run_one_time_jobs_reset: удаляет только habr/hh по URL, не трогает kwork."""
+    import sqlite3
+    legacy_path = Path(_TMPDIR) / "jobs_reset_test.db"
+    conn = sqlite3.connect(legacy_path)
+    conn.execute("CREATE TABLE seen (id TEXT PRIMARY KEY, title TEXT, url TEXT, first_seen TEXT, status TEXT, notified INTEGER DEFAULT 0, source TEXT)")
+    conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("CREATE TABLE user_settings (chat_id INTEGER PRIMARY KEY, is_active INTEGER DEFAULT 1)")
+    conn.executemany("INSERT INTO seen (id, title, url, first_seen, status, notified, source) VALUES (?, ?, ?, ?, ?, ?, ?)", [
+        ("k1", "Kwork заказ", "https://kwork.ru/projects/1", "2027-01-01", "sent", 1, "kwork"),
+        ("h1", "Habr вакансия", "https://career.habr.com/vacancy/1", "2027-01-01", "found", 0, "habr"),
+        ("hh1", "hh.ru вакансия", "https://hh.ru/vacancy/1", "2027-01-01", "found", 0, "hh"),
+    ])
+    conn.commit()
+    conn.close()
+
+    # Первый вызов — должен удалить 2 записи (habr + hh)
+    removed = storage.run_one_time_jobs_reset(db_path=legacy_path)
+    assert removed == 2, f"Ожидалось 2 удаления, got {removed}"
+
+    conn = sqlite3.connect(legacy_path)
+    conn.row_factory = sqlite3.Row
+    seen_rows = {r["id"]: r["url"] for r in conn.execute("SELECT id, url FROM seen").fetchall()}
+    flag = conn.execute("SELECT 1 FROM app_migrations WHERE key = 'reset_jobs_v3_detailed_drafts'").fetchone()
+    conn.close()
+
+    assert "k1" in seen_rows, seen_rows  # kwork не удалён
+    assert seen_rows["k1"] == "https://kwork.ru/projects/1", seen_rows
+    assert "h1" not in seen_rows, seen_rows  # habr удалён
+    assert "hh1" not in seen_rows, seen_rows  # hh удалён
+    assert flag is not None, "Маркер сброса должен быть записан в app_migrations"
+
+    # Повторный вызов — должен вернуть 0 (уже применено)
+    removed2 = storage.run_one_time_jobs_reset(db_path=legacy_path)
+    assert removed2 == 0, f"Повторный вызов должен вернуть 0, got {removed2}"
+    print("test_run_one_time_jobs_reset passed")
+
+
 async def test_source_toggle() -> None:
     """Переключатели источников в user_settings."""
     chat_id = 555555
@@ -631,6 +669,7 @@ async def main() -> None:
     test_hh_user_agent()
     test_source_badges()
     test_migrate_reset_jobs_v2()
+    test_run_one_time_jobs_reset()
     print("Все smoke-тесты успешно пройдены!")
 
 

@@ -1,5 +1,6 @@
 """Модуль работы с SQLite хранилищем."""
 from __future__ import annotations
+import logging
 import sqlite3, json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,6 +11,8 @@ import config
 DB_PATH = Path(__file__).resolve().parent / "seen.db"
 HANDLED = ("sent", "sent_ai_error", "garbage", "skipped")
 COLS = [("budget","TEXT"),("created_at","TEXT"),("url","TEXT"),("status","TEXT DEFAULT 'found'"),("updated_at","TEXT"),("notified","INTEGER DEFAULT 0"),("replied","INTEGER DEFAULT 0"),("description","TEXT"),("ai_score","TEXT"),("ai_fit","TEXT"),("ai_reason","TEXT"),("ai_draft","TEXT"),("ai_verdict","TEXT"),("ai_risk","TEXT"),("ai_draft_reply","TEXT"),("ai_price","TEXT"),("ai_term","TEXT"),("source","TEXT DEFAULT 'kwork'")]
+
+logger = logging.getLogger(__name__)
 
 def get_db(db_path=None):
     c = sqlite3.connect(db_path if db_path is not None else DB_PATH)
@@ -85,6 +88,46 @@ def migrate_reset_jobs_v2(db_path=None) -> None:
         conn.commit()
     except Exception:
         pass
+    finally:
+        conn.close()
+
+
+def run_one_time_jobs_reset(marker_key: str = "reset_jobs_v3_detailed_drafts", db_path=None) -> int:
+    """Одноразовый сброс вакансий (habr.com / hh.ru) из seen при первом старте после обновления.
+
+    Создаёт служебную таблицу app_migrations (key TEXT PRIMARY KEY, applied_at TEXT),
+    если marker_key уже применён — возвращает 0 и ничего не делает.
+    Иначе удаляет из seen только записи с url LIKE '%habr.com%' OR url LIKE '%hh.ru%',
+    не затрагивая заказы Kwork, user_settings, фильтры и ai_cache.
+    Возвращает количество удалённых строк.
+    """
+    conn = get_db(db_path)
+    try:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS app_migrations (key TEXT PRIMARY KEY, applied_at TEXT)"
+        )
+        conn.commit()
+        already = conn.execute(
+            "SELECT 1 FROM app_migrations WHERE key = ?", (marker_key,)
+        ).fetchone()
+        if already:
+            return 0
+
+        cur = conn.execute(
+            "DELETE FROM seen WHERE url LIKE '%habr.com%' OR url LIKE '%hh.ru%'"
+        )
+        removed = cur.rowcount
+
+        conn.execute(
+            "INSERT OR IGNORE INTO app_migrations (key, applied_at) VALUES (?, ?)",
+            (marker_key, datetime.now(timezone.utc).isoformat()),
+        )
+        conn.commit()
+        logger.info("One-time jobs reset: removed %d records (marker=%s)", removed, marker_key)
+        return removed
+    except Exception as e:
+        logger.error("One-time jobs reset failed: %s", e)
+        return 0
     finally:
         conn.close()
 

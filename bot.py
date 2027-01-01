@@ -198,6 +198,8 @@ async def main() -> None:
     )
 
     storage.init_db()
+    removed = storage.run_one_time_jobs_reset()
+    logger.info("One-time jobs reset: removed %d records", removed)
     config.load_filters()
     user_settings.ensure_user_settings(config.ADMIN_CHAT_ID)
 
